@@ -223,6 +223,13 @@ impl ProxyTable {
     fn owned(&self, owner: &str, id: u32) -> Result<&Running, String> {
         self.running.get(&id).filter(|running| running.owner == owner).ok_or_else(|| format!("no RDP proxy {id}"))
     }
+
+    fn ensure_generation(&self, owner: &str, generation: u64) -> Result<(), String> {
+        if self.generations.get(owner).copied().unwrap_or_default() != generation {
+            return Err("RDP proxy's page has gone".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -236,20 +243,30 @@ impl Proxies {
         *self.table.lock().unwrap().generations.entry(owner.into()).or_default()
     }
 
+    fn ensure_generation(&self, owner: &str, generation: u64) -> Result<(), String> {
+        self.table.lock().unwrap().ensure_generation(owner, generation)
+    }
+
     fn insert(&self, running: Running) -> Result<u32, String> {
         let mut table = self.table.lock().unwrap();
-        if table.generations.get(&running.owner).copied().unwrap_or_default() != running.generation {
-            return Err("RDP proxy's page has gone".into());
-        }
+        table.ensure_generation(&running.owner, running.generation)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         table.running.insert(id, running);
         Ok(id)
     }
 
     pub fn reset(&self, owner: &str) {
-        let mut table = self.table.lock().unwrap();
-        *table.generations.entry(owner.into()).or_default() += 1;
-        table.running.retain(|_, running| running.owner != owner);
+        let retired: Vec<Running> = {
+            let mut table = self.table.lock().unwrap();
+            *table.generations.entry(owner.into()).or_default() += 1;
+            let ids: Vec<u32> = table
+                .running
+                .iter()
+                .filter_map(|(&id, running)| (running.owner == owner).then_some(id))
+                .collect();
+            ids.into_iter().filter_map(|id| table.running.remove(&id)).collect()
+        };
+        drop(retired);
     }
 }
 
@@ -275,17 +292,27 @@ fn start_proxy_with<R: Runtime, F>(
 {
     let view = message.webview_ref();
     let owner = view.label().to_owned();
-    let generation = view.state::<Proxies>().generation(&owner);
-    let ssh = view.state::<Host>().0.capture(&owner);
+    let Some(proxies) = view.try_state::<Proxies>() else {
+        resolver.reject("RDP proxy state is not managed");
+        return;
+    };
+    let Some(host) = view.try_state::<Host>() else {
+        resolver.reject("RDP SSH host state is not managed");
+        return;
+    };
+    let generation = proxies.generation(&owner);
+    let ssh = host.0.capture(&owner);
     resolver.respond_async(async move {
         let item = |key| CommandItem { plugin: None, name: "rdp_proxy_start", key, message: &message, acl: &acl };
         let autologon = CommandArg::from_command(item("autologon"))?;
         let server_name = CommandArg::from_command(item("serverName"))?;
         let events = CommandArg::from_command(item("events"))?;
+        let missing_state = || "RDP proxy state is not managed".to_string();
+        message.webview_ref().try_state::<Proxies>().ok_or_else(missing_state)?.ensure_generation(&owner, generation)?;
         let proxy = Arc::new(Proxy::new(Some(ssh), autologon, server_name, events)?);
         let (port, listener) = listen(proxy.clone()).await?;
         let token = proxy.token.clone();
-        let proxies = message.webview_ref().state::<Proxies>();
+        let proxies = message.webview_ref().try_state::<Proxies>().ok_or_else(missing_state)?;
         let id = proxies.insert(Running { owner, generation, proxy, listener })?;
         Ok(Started { id, url: format!("ws://127.0.0.1:{port}/{token}"), token })
     });
@@ -341,10 +368,15 @@ pub fn rdp_proxy_stats<R: Runtime>(webview: tauri::Webview<R>, proxies: State<'_
 
 #[tauri::command]
 pub fn rdp_proxy_close<R: Runtime>(webview: tauri::Webview<R>, proxies: State<'_, Proxies>, id: u32) {
-    let mut table = proxies.table.lock().unwrap();
-    if table.owned(webview.label(), id).is_ok() {
-        table.running.remove(&id);
-    }
+    let removed = {
+        let mut table = proxies.table.lock().unwrap();
+        if table.owned(webview.label(), id).is_ok() {
+            table.running.remove(&id)
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 fn random_token() -> Result<String, String> {

@@ -36,14 +36,27 @@ async fn poll_once<F: std::future::Future>(mut future: Pin<&mut F>) -> Poll<F::O
 // Only the listener is replaced. The real dispatcher decodes the page wire arguments,
 // registers the proxy and settles its questions through the ordinary Tauri commands.
 fn app() -> tauri::App<MockRuntime> {
-    mock_builder()
-        .manage(Proxies::default())
-        .invoke_handler(|invoke| {
+    app_with_listener(true, |_| async {
+        let listener = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        Ok((1234, listener))
+    })
+}
+
+fn app_with_listener<F, Fut>(manage_proxies: bool, listen: F) -> tauri::App<MockRuntime>
+where
+    F: Fn(Arc<Proxy>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Listener, String>> + Send + 'static,
+{
+    let listen = Arc::new(listen);
+    let mut builder = mock_builder();
+    if manage_proxies {
+        builder = builder.manage(Proxies::default());
+    }
+    builder
+        .invoke_handler(move |invoke| {
             if invoke.message.command() == "rdp_proxy_start" {
-                start_proxy_with(invoke, |_| async {
-                    let listener = tokio::spawn(std::future::pending::<()>()).abort_handle();
-                    Ok((1234, listener))
-                });
+                let listen = listen.clone();
+                start_proxy_with(invoke, move |proxy| listen(proxy));
                 return true;
             }
             let commands: fn(Invoke<MockRuntime>) -> bool =
@@ -213,7 +226,16 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
 
 #[test]
 fn reset_between_receipt_and_registration_refuses_the_start() {
-    let app = app();
+    let listen_calls = Arc::new(AtomicUsize::new(0));
+    let counted = listen_calls.clone();
+    let app = app_with_listener(true, move |_| {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let listener = tokio::spawn(std::future::pending::<()>()).abort_handle();
+            Ok((1234, listener))
+        }
+    });
     let window = WebviewWindowBuilder::new(&app, "first", Default::default())
         .build()
         .unwrap();
@@ -242,7 +264,167 @@ fn reset_between_receipt_and_registration_refuses_the_start() {
         Err(json!("RDP proxy's page has gone")),
         "a start from the retired generation must be refused"
     );
+    assert_eq!(
+        listen_calls.load(Ordering::Relaxed),
+        0,
+        "a start already retired before listen must not bind a listener"
+    );
     assert_eq!(start_from(&window).unwrap()["id"], 1);
+    assert_eq!(listen_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn reset_during_listen_refuses_registration_and_aborts_listener() {
+    let listen_calls = Arc::new(AtomicUsize::new(0));
+    let counted = listen_calls.clone();
+    let (aborted_tx, aborted_rx) = oneshot::channel::<()>();
+    let aborted_tx = Arc::new(Mutex::new(Some(aborted_tx)));
+    let handle_slot: Arc<Mutex<Option<tauri::AppHandle<MockRuntime>>>> = Arc::new(Mutex::new(None));
+    let handle_in_listen = handle_slot.clone();
+    let app = app_with_listener(true, move |_| {
+        let counted = counted.clone();
+        let aborted_tx = aborted_tx.clone();
+        let handle_in_listen = handle_in_listen.clone();
+        async move {
+            counted.fetch_add(1, Ordering::Relaxed);
+            handle_in_listen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state::<Proxies>()
+                .reset("first");
+            let guard = aborted_tx.lock().unwrap().take();
+            let listener = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            })
+            .abort_handle();
+            Ok((1234, listener))
+        }
+    });
+    *handle_slot.lock().unwrap() = Some(app.handle().clone());
+    app.manage(Host(Arc::new(FixtureHost(|_: &str| -> Arc<dyn SshPage> {
+        Arc::new(FixturePage::default())
+    }))));
+    let window = WebviewWindowBuilder::new(&app, "first", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        start_from(&window),
+        Err(json!("RDP proxy's page has gone")),
+        "a reset racing with listen must still refuse registration"
+    );
+    assert_eq!(listen_calls.load(Ordering::Relaxed), 1);
+    assert!(app
+        .state::<Proxies>()
+        .table
+        .lock()
+        .unwrap()
+        .running
+        .is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), aborted_rx)
+            .await
+            .expect("aborted listener must drop promptly")
+            .is_err(),
+        "refused registration must abort the listener task"
+    );
+}
+
+#[test]
+fn start_without_managed_state_rejects_without_panicking() {
+    let no_proxies = app_with_listener(false, |_| async {
+        let listener = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        Ok((1234, listener))
+    });
+    let window = WebviewWindowBuilder::new(&no_proxies, "first", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        start_from(&window),
+        Err(json!("RDP proxy state is not managed")),
+        "missing Proxies state must reject without panicking"
+    );
+
+    let no_host = app();
+    let window = WebviewWindowBuilder::new(&no_host, "first", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        start_from(&window),
+        Err(json!("RDP SSH host state is not managed")),
+        "missing Host state must reject without panicking"
+    );
+}
+
+#[test]
+fn reset_and_close_drop_ssh_page_without_holding_proxy_table_lock() {
+    struct LockCheckingPage {
+        handle: tauri::AppHandle<MockRuntime>,
+        unlocked_drops: Arc<AtomicUsize>,
+        locked_drops: Arc<AtomicUsize>,
+    }
+
+    impl SshPage for LockCheckingPage {
+        fn connect(&self, _client: u32, _request: SshRequest) -> SshFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    impl Drop for LockCheckingPage {
+        fn drop(&mut self) {
+            if self.handle.state::<Proxies>().table.try_lock().is_ok() {
+                self.unlocked_drops.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.locked_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let app = app();
+    let unlocked_drops = Arc::new(AtomicUsize::new(0));
+    let locked_drops = Arc::new(AtomicUsize::new(0));
+    let handle = app.handle().clone();
+    let unlocked = unlocked_drops.clone();
+    let locked = locked_drops.clone();
+    app.manage(Host(Arc::new(FixtureHost(
+        move |_: &str| -> Arc<dyn SshPage> {
+            Arc::new(LockCheckingPage {
+                handle: handle.clone(),
+                unlocked_drops: unlocked.clone(),
+                locked_drops: locked.clone(),
+            })
+        },
+    ))));
+    let owner = WebviewWindowBuilder::new(&app, "first", Default::default())
+        .build()
+        .unwrap();
+
+    assert_eq!(start_from(&owner).unwrap()["id"], 1);
+    assert_eq!(
+        invoke(&owner, "rdp_proxy_close", json!({"id": 1})),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        (
+            unlocked_drops.load(Ordering::Relaxed),
+            locked_drops.load(Ordering::Relaxed)
+        ),
+        (1, 0),
+        "rdp_proxy_close must release proxy table lock before dropping Running"
+    );
+
+    assert_eq!(start_from(&owner).unwrap()["id"], 2);
+    app.state::<Proxies>().reset("first");
+    assert_eq!(
+        (
+            unlocked_drops.load(Ordering::Relaxed),
+            locked_drops.load(Ordering::Relaxed)
+        ),
+        (2, 0),
+        "Proxies::reset must release proxy table lock before dropping Running"
+    );
 }
 
 #[tokio::test]
