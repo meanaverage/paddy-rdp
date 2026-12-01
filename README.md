@@ -2,7 +2,7 @@
 
 Paddy's trusted core component for remote desktops: IronRDP in the webview, native TCP/TLS and RD Gateway transport, shared drives, and portable Rust policy cores. This repository is separate from the classic Tabby extension at [meanaverage/tabby-rdp](https://github.com/meanaverage/tabby-rdp). The internal package name remains `tabby-rdp` for compatibility with stored configuration and the host module registry.
 
-Paddy pins this repository as a submodule at `components/paddy-rdp` and includes it by default. This is a source/build boundary; it is not yet a downloadable sandboxed plugin. Installation and updates still come from Paddy. The native transport accepts an explicit `SshHost` interface, so this repository cannot look up Paddy's SSH sessions itself. The host checks the requesting window's ownership before opening a stream.
+Paddy pins this repository as a submodule at `components/paddy-rdp` and includes it by default. This is a source/build boundary; it is not yet a downloadable sandboxed plugin. Installation and updates still come from Paddy. The native transport accepts an explicit `SshHost` interface, so this repository cannot look up Paddy's SSH sessions itself. The host dispatches `rdp_proxy_start` directly after its trusted-webview check. At receipt, `SshHost::capture(owner)` supplies the SSH page for that webview. Its `SshPage::connect` resolves managed streams against that lifetime. The host calls `Proxies::reset(owner)` when the page retires. Reset drops its pending replies and invalidates queued starts, including when another page reuses the label.
 
 ## Contents
 

@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 [dependencies]
 paddy-rdp-file-core = { path = "../rdp-file-core" }
-tauri = { version = "2.12", features = [] }
+tauri = { version = "2.12", default-features = false, features = ["wry", "dynamic-acl"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,6 +26,7 @@ hmac = "0.13"
 rustls-platform-verifier = "0.7"
 uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
+tauri = { version = "2.12", default-features = false, features = ["test"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
 tempfile = "3"
 
