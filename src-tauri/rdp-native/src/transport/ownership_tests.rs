@@ -149,6 +149,30 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
         Ok(json!({"bytesIn":11,"bytesOut":17})),
         "foreign close must preserve the proxy"
     );
+    let mut second = std::pin::pin!(proxy.check_certificate(
+        "second fixture".into(),
+        true,
+        String::new(),
+        false
+    ));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(
+        invoke(
+            &owner,
+            "rdp_proxy_answer",
+            json!({"id": id, "request": 2, "value": null})
+        ),
+        Ok(Value::Null)
+    );
+    assert!(
+        futures_util::poll!(&mut pending).is_pending(),
+        "answering request 2 must leave request 1 pending"
+    );
+    assert_eq!(
+        second.now_or_never(),
+        Some(Ok(())),
+        "request 2 must receive its approval"
+    );
     assert_eq!(
         invoke(&owner, "rdp_proxy_answer", decision.clone()),
         Ok(Value::Null),
@@ -165,8 +189,8 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
         assert!(futures_util::poll!(&mut cancelled).is_pending());
     }
     assert_eq!(
-        invoke(&owner, "rdp_proxy_answer", json!({"id":id,"request":2})),
-        Err(json!("no pending RDP request 2")),
+        invoke(&owner, "rdp_proxy_answer", json!({"id":id,"request":3})),
+        Err(json!("no pending RDP request 3")),
         "a cancelled waiter cannot accept an answer"
     );
     assert_eq!(
