@@ -11,6 +11,8 @@
 mod drives;
 mod gateway;
 mod ntlm;
+#[cfg(test)]
+mod ownership_tests;
 
 pub use drives::*;
 
@@ -27,8 +29,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
-use tauri::State;
+use tauri::ipc::{Channel, CommandArg, CommandItem, Invoke};
+use tauri::{Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -123,10 +125,10 @@ type Answer = Result<serde_json::Value, String>;
 struct Proxy {
     token: String,
     autologon: bool,
-    server_name: Mutex<Option<String>>,
+    server_name: Option<String>,
     events: Channel<ProxyEvent>,
-    /// For the page's SSH clients (none in tests).
-    app: Option<SshAccess>,
+    /// The host's SSH page captured when this proxy was requested.
+    ssh: Option<Arc<dyn SshPage>>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     next_request: AtomicU32,
@@ -137,6 +139,22 @@ struct Proxy {
 }
 
 impl Proxy {
+    fn new(ssh: Option<Arc<dyn SshPage>>, autologon: bool, server_name: Option<String>, events: Channel<ProxyEvent>) -> Result<Self, String> {
+        Ok(Self {
+            token: random_token()?,
+            autologon,
+            server_name,
+            events,
+            ssh,
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            next_request: AtomicU32::new(0),
+            answers: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+        })
+    }
+
     fn log(&self, message: impl Into<String>) {
         let _ = self.events.send(ProxyEvent::Log { message: message.into() });
     }
@@ -201,6 +219,12 @@ struct ProxyTable {
     generations: HashMap<String, u64>,
 }
 
+impl ProxyTable {
+    fn owned(&self, owner: &str, id: u32) -> Result<&Running, String> {
+        self.running.get(&id).filter(|running| running.owner == owner).ok_or_else(|| format!("no RDP proxy {id}"))
+    }
+}
+
 #[derive(Default)]
 pub struct Proxies {
     next: AtomicU32,
@@ -227,10 +251,6 @@ impl Proxies {
         *table.generations.entry(owner.into()).or_default() += 1;
         table.running.retain(|_, running| running.owner != owner);
     }
-
-    fn get(&self, id: u32) -> Result<Arc<Proxy>, String> {
-        self.table.lock().unwrap().running.get(&id).map(|r| r.proxy.clone()).ok_or_else(|| format!("no RDP proxy {id}"))
-    }
 }
 
 #[derive(Serialize)]
@@ -240,41 +260,40 @@ pub struct Started {
     token: String,
 }
 
-#[tauri::command]
-pub async fn rdp_proxy_start(
-    host: State<'_, Host>,
-    webview: tauri::Webview,
-    proxies: State<'_, Proxies>,
-    autologon: bool,
-    server_name: Option<String>,
-    events: Channel<ProxyEvent>,
-) -> Result<Started, String> {
-    let owner = webview.label().to_string();
-    let generation = proxies.generation(&owner);
-    let (proxy, port, listener) = start(Some(SshAccess { host: host.0.clone(), owner: owner.clone() }), autologon, events).await?;
-    *proxy.server_name.lock().unwrap() = server_name;
-    let token = proxy.token.clone();
-    let id = proxies.insert(Running { owner, generation, proxy, listener })?;
-    Ok(Started { id, url: format!("ws://127.0.0.1:{port}/{token}"), token })
+/// Dispatch directly at IPC receipt so a queued start retains the issuing page through registration.
+pub fn rdp_proxy_start<R: Runtime>(invoke: Invoke<R>) {
+    start_proxy_with(invoke, listen);
 }
 
-async fn start(app: Option<SshAccess>, autologon: bool, events: Channel<ProxyEvent>) -> Result<(Arc<Proxy>, u16, tokio::task::AbortHandle), String> {
+type Listener = (u16, tokio::task::AbortHandle);
+
+fn start_proxy_with<R: Runtime, F>(
+    Invoke { message, resolver, acl }: Invoke<R>,
+    listen: impl FnOnce(Arc<Proxy>) -> F + Send + 'static,
+) where
+    F: std::future::Future<Output = Result<Listener, String>> + Send,
+{
+    let view = message.webview_ref();
+    let owner = view.label().to_owned();
+    let generation = view.state::<Proxies>().generation(&owner);
+    let ssh = view.state::<Host>().0.capture(&owner);
+    resolver.respond_async(async move {
+        let item = |key| CommandItem { plugin: None, name: "rdp_proxy_start", key, message: &message, acl: &acl };
+        let autologon = CommandArg::from_command(item("autologon"))?;
+        let server_name = CommandArg::from_command(item("serverName"))?;
+        let events = CommandArg::from_command(item("events"))?;
+        let proxy = Arc::new(Proxy::new(Some(ssh), autologon, server_name, events)?);
+        let (port, listener) = listen(proxy.clone()).await?;
+        let token = proxy.token.clone();
+        let proxies = message.webview_ref().state::<Proxies>();
+        let id = proxies.insert(Running { owner, generation, proxy, listener })?;
+        Ok(Started { id, url: format!("ws://127.0.0.1:{port}/{token}"), token })
+    });
+}
+
+async fn listen(serving: Arc<Proxy>) -> Result<Listener, String> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let proxy = Arc::new(Proxy {
-        token: random_token()?,
-        autologon,
-        server_name: Mutex::new(None),
-        events,
-        app,
-        bytes_in: AtomicU64::new(0),
-        bytes_out: AtomicU64::new(0),
-        next_request: AtomicU32::new(0),
-        answers: Mutex::new(HashMap::new()),
-        closed: AtomicBool::new(false),
-        clients: AtomicUsize::new(0),
-    });
-    let serving = proxy.clone();
     // The connections live in the listener task's JoinSet: closing the proxy aborts them all, idle or not.
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
@@ -288,21 +307,21 @@ async fn start(app: Option<SshAccess>, autologon: bool, events: Channel<ProxyEve
             connections.spawn(serve(serving.clone(), socket));
         }
     });
-    Ok((proxy, port, task.abort_handle()))
+    Ok((port, task.abort_handle()))
 }
 
 /// The page's answer to an event's request: `value`, or `error` (a refused certificate, no SSH connection, …).
 #[tauri::command]
-pub fn rdp_proxy_answer(proxies: State<'_, Proxies>, id: u32, request: u32, value: Option<serde_json::Value>, error: Option<String>) -> Result<(), String> {
-    let proxy = proxies.get(id)?;
-    let waiting = proxy.answers.lock().unwrap().remove(&request);
-    if let Some(tx) = waiting {
-        let _ = tx.send(match error {
-            Some(error) => Err(error),
-            None => Ok(value.unwrap_or(serde_json::Value::Null)),
-        });
-    }
-    Ok(())
+pub fn rdp_proxy_answer<R: Runtime>(webview: tauri::Webview<R>, proxies: State<'_, Proxies>, id: u32, request: u32, value: Option<serde_json::Value>, error: Option<String>) -> Result<(), String> {
+    let table = proxies.table.lock().unwrap();
+    let running = table.owned(webview.label(), id)?;
+    let missing = || format!("no pending RDP request {request}");
+    let tx = running.proxy.answers.lock().unwrap().remove(&request).ok_or_else(missing)?;
+    let answer = match error {
+        Some(error) => Err(error),
+        None => Ok(value.unwrap_or(serde_json::Value::Null)),
+    };
+    tx.send(answer).map_err(|_| missing())
 }
 
 #[derive(Serialize)]
@@ -314,14 +333,18 @@ pub struct Stats {
 
 /// RDP bytes relayed since the proxy started (after TLS, before any SSH): from the server, and to it.
 #[tauri::command]
-pub fn rdp_proxy_stats(proxies: State<'_, Proxies>, id: u32) -> Result<Stats, String> {
-    let proxy = proxies.get(id)?;
+pub fn rdp_proxy_stats<R: Runtime>(webview: tauri::Webview<R>, proxies: State<'_, Proxies>, id: u32) -> Result<Stats, String> {
+    let table = proxies.table.lock().unwrap();
+    let proxy = &table.owned(webview.label(), id)?.proxy;
     Ok(Stats { bytes_in: proxy.bytes_in.load(Ordering::Relaxed), bytes_out: proxy.bytes_out.load(Ordering::Relaxed) })
 }
 
 #[tauri::command]
-pub fn rdp_proxy_close(proxies: State<'_, Proxies>, id: u32) {
-    proxies.table.lock().unwrap().running.remove(&id);
+pub fn rdp_proxy_close<R: Runtime>(webview: tauri::Webview<R>, proxies: State<'_, Proxies>, id: u32) {
+    let mut table = proxies.table.lock().unwrap();
+    if table.owned(webview.label(), id).is_ok() {
+        table.running.remove(&id);
+    }
 }
 
 fn random_token() -> Result<String, String> {
@@ -705,12 +728,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// Only the host can resolve an authenticated SSH client owned by the calling page.
 pub enum SshRequest { Tcp { host: String, port: u16 }, Exec { command: String } }
 pub type SshFuture = Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Duplex>, String>> + Send>>;
-pub trait SshHost: Send + Sync { fn connect(&self, owner: String, client: u32, request: SshRequest) -> SshFuture; }
-pub struct Host(pub Arc<dyn SshHost>);
-struct SshAccess { host: Arc<dyn SshHost>, owner: String }
-impl SshAccess {
-    fn connect(&self, client: u32, request: SshRequest) -> SshFuture { self.host.connect(self.owner.clone(), client, request) }
+/// Capture this window's SSH page synchronously when the host dispatches proxy start.
+pub trait SshHost: Send + Sync {
+    fn capture(&self, owner: &str) -> Arc<dyn SshPage>;
 }
+
+/// Resolve managed streams against this captured lifetime, including after its label is reused.
+pub trait SshPage: Send + Sync {
+    fn connect(&self, client: u32, request: SshRequest) -> SshFuture;
+}
+
+pub struct Host(pub Arc<dyn SshHost>);
 
 /// A stream that keeps something alive as long as it is (the ssh process behind it).
 struct Guarded<T> {
@@ -851,9 +879,9 @@ impl gateway::Hooks for GatewayHooks<'_> {
 /// Opens where the page said this connection goes (`request`: the number of its answer, for a gateway's events).
 async fn open_upstream(proxy: &Proxy, request: u32, upstream: &Upstream) -> Result<Box<dyn Duplex>, String> {
     let Upstream::Gateway { via, gateway, account, target, client_name } = upstream else {
-        return open_direct(upstream, proxy.app.as_ref()).await;
+        return open_direct(upstream, proxy.ssh.as_deref()).await;
     };
-    let raw = open_direct(via, proxy.app.as_ref()).await?;
+    let raw = open_direct(via, proxy.ssh.as_deref()).await?;
     let hooks = GatewayHooks { proxy, upstream: request };
     match gateway::connect(raw, gateway, account, target, client_name, &hooks).await {
         Ok(stream) => {
@@ -869,15 +897,15 @@ async fn open_upstream(proxy: &Proxy, request: u32, upstream: &Upstream) -> Resu
 }
 
 /// A stream to host:port as one of the ways says (not through a gateway).
-async fn open_direct(upstream: &Upstream, app: Option<&SshAccess>) -> Result<Box<dyn Duplex>, String> {
+async fn open_direct(upstream: &Upstream, ssh: Option<&dyn SshPage>) -> Result<Box<dyn Duplex>, String> {
     match upstream {
         Upstream::Gateway { .. } => Err("a gateway can't be reached through another gateway".into()),
         Upstream::SshTcp { client, host, port } => {
-            let stream = app.ok_or("no SSH here")?.connect(*client, SshRequest::Tcp { host: host.clone(), port: *port }).await?;
+            let stream = ssh.ok_or("no SSH here")?.connect(*client, SshRequest::Tcp { host: host.clone(), port: *port }).await?;
             Ok(Box::new(Drained::new(stream, MAX_UNREAD_SSH)))
         }
         Upstream::SshExec { client, command } => {
-            let stream = app.ok_or("no SSH here")?.connect(*client, SshRequest::Exec { command: command.clone() }).await?;
+            let stream = ssh.ok_or("no SSH here")?.connect(*client, SshRequest::Exec { command: command.clone() }).await?;
             Ok(Box::new(Drained::new(stream, MAX_UNREAD_SSH)))
         }
         Upstream::Tcp { host, port } => {
@@ -1077,8 +1105,7 @@ async fn connect(proxy: &Proxy, ws: &mut WebSocket, request: Request) -> Result<
         return Err(failed("the server sent no certificate".into()));
     };
     // Before the client gets the response it waits for to start CredSSP: no credentials have been sent yet.
-    let server_name = proxy.server_name.lock().unwrap().clone();
-    let valid = match server_name { Some(ref name) => gateway::valid_for(name, &chain).await, None => false };
+    let valid = match &proxy.server_name { Some(name) => gateway::valid_for(name, &chain).await, None => false };
     let reason = if valid { String::new() } else { "Not verified for this server by this computer's certificate authorities".into() };
     let without_nla = x224.as_ref().is_some_and(|confirm| !offers_nla(confirm));
     proxy.check_certificate(fingerprint_of(leaf.as_ref()), valid, reason, without_nla).await.map_err(failed)?;
@@ -1184,6 +1211,13 @@ async fn relay(proxy: &Proxy, ws: &mut WebSocket, tls: impl Duplex, early_auth: 
         _ = upstream => {}
         _ = downstream => {}
     }
+}
+
+#[cfg(test)]
+async fn start(ssh: Option<Arc<dyn SshPage>>, autologon: bool, events: Channel<ProxyEvent>) -> Result<(Arc<Proxy>, u16, tokio::task::AbortHandle), String> {
+    let proxy = Arc::new(Proxy::new(ssh, autologon, None, events)?);
+    let (port, listener) = listen(proxy.clone()).await?;
+    Ok((proxy, port, listener))
 }
 
 #[cfg(test)]
@@ -2036,8 +2070,8 @@ mod lifecycle_tests {
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/{}", proxy.token), stream).await.unwrap();
         proxies.reset("first");
-        assert!(proxies.get(id).is_err());
-        assert!(proxies.get(other_id).is_ok());
+        assert!(proxies.table.lock().unwrap().owned("first", id).is_err());
+        assert!(proxies.table.lock().unwrap().owned("second", other_id).is_ok());
         assert!(tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap().is_err());
         assert!(proxy.answers.lock().unwrap().is_empty());
         assert!(proxy.upstream().await.is_err());
@@ -2048,37 +2082,5 @@ mod lifecycle_tests {
         assert!(proxies.insert(Running { owner: "first".into(), generation, proxy: late, listener }).is_err());
         assert!(closes(late_port).await);
         proxies.reset("second");
-    }
-}
-
-#[cfg(test)]
-mod host_boundary_tests {
-    use super::*;
-    struct RecordingHost(Mutex<Vec<(String, u32, String)>>);
-    impl SshHost for RecordingHost {
-        fn connect(&self, owner: String, client: u32, request: SshRequest) -> SshFuture {
-            let request = match request {
-                SshRequest::Tcp { host, port } => format!("tcp:{host}:{port}"),
-                SshRequest::Exec { command } => format!("exec:{command}"),
-            };
-            self.0.lock().unwrap().push((owner, client, request));
-            Box::pin(async { Err("fixture host denied stream".into()) })
-        }
-    }
-    #[tokio::test]
-    async fn ssh_requests_retain_window_owner_client_and_destination() {
-        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
-        let access = SshAccess { host: host.clone(), owner: "window-fixture".into() };
-        for upstream in [
-            Upstream::SshTcp { client: 17, host: "server.invalid".into(), port: 3389 },
-            Upstream::SshExec { client: 23, command: "fixture command".into() },
-        ] {
-            assert_eq!(open_direct(&upstream, Some(&access)).await.err().unwrap(), "fixture host denied stream");
-            assert_eq!(open_direct(&upstream, None).await.err().unwrap(), "no SSH here");
-        }
-        assert_eq!(*host.0.lock().unwrap(), vec![
-            ("window-fixture".into(), 17, "tcp:server.invalid:3389".into()),
-            ("window-fixture".into(), 23, "exec:fixture command".into()),
-        ]);
     }
 }
