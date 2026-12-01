@@ -999,6 +999,7 @@ async fn serve(proxy: Arc<Proxy>, socket: TcpStream) {
     // message, which has to be small and arrive soon (the WebSocket upgrade included).
     let hello = tokio::time::timeout(HELLO_TIMEOUT, async {
         let expected = format!("/{}", proxy.token);
+        #[allow(clippy::result_large_err)]
         let verify = |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
             use subtle::ConstantTimeEq;
             if request.uri().path().as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {

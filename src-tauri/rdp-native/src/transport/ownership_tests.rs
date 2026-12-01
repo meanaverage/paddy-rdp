@@ -29,6 +29,10 @@ fn invoke(view: &WebviewWindow<MockRuntime>, command: &str, body: Value) -> Resu
     get_ipc_response(view, request(command, body)).map(|body| body.deserialize().unwrap())
 }
 
+async fn poll_once<F: std::future::Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
 // Only the listener is replaced. The real dispatcher decodes the page wire arguments,
 // registers the proxy and settles its questions through the ordinary Tauri commands.
 fn app() -> tauri::App<MockRuntime> {
@@ -126,7 +130,7 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
     proxy.bytes_out.store(17, Ordering::Relaxed);
     let mut pending =
         std::pin::pin!(proxy.check_certificate("fixture".into(), false, String::new(), false));
-    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert!(poll_once(pending.as_mut()).await.is_pending());
     let missing = json!(format!("no RDP proxy {id}"));
     let decision = json!({"id": id, "request": 1, "value": null, "error": "fixture declined"});
     assert_eq!(
@@ -134,7 +138,10 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
         Err(missing.clone()),
         "foreign reply must leave the decision pending"
     );
-    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert!(
+        poll_once(pending.as_mut()).await.is_pending(),
+        "foreign reply must not consume the pending decision"
+    );
     assert_eq!(
         invoke(&other, "rdp_proxy_stats", json!({"id": id})),
         Err(missing.clone()),
@@ -155,7 +162,7 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
         String::new(),
         false
     ));
-    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(poll_once(second.as_mut()).await.is_pending());
     assert_eq!(
         invoke(
             &owner,
@@ -165,7 +172,7 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
         Ok(Value::Null)
     );
     assert!(
-        futures_util::poll!(&mut pending).is_pending(),
+        poll_once(pending.as_mut()).await.is_pending(),
         "answering request 2 must leave request 1 pending"
     );
     assert_eq!(
@@ -186,7 +193,7 @@ async fn only_the_issuing_page_settles_its_pending_decision() {
     );
     {
         let mut cancelled = std::pin::pin!(proxy.upstream());
-        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(poll_once(cancelled.as_mut()).await.is_pending());
     }
     assert_eq!(
         invoke(&owner, "rdp_proxy_answer", json!({"id":id,"request":3})),
@@ -290,7 +297,7 @@ async fn route_answers_keep_the_native_page_captured_at_start() {
         ),
     ] {
         let mut pending = std::pin::pin!(proxy.upstream());
-        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(poll_once(pending.as_mut()).await.is_pending());
         if request == 1 {
             assert_eq!(
                 invoke(
@@ -301,7 +308,7 @@ async fn route_answers_keep_the_native_page_captured_at_start() {
                 Err(json!("no RDP proxy 1"))
             );
             assert!(
-                futures_util::poll!(&mut pending).is_pending(),
+                poll_once(pending.as_mut()).await.is_pending(),
                 "foreign completion must preserve the upstream waiter"
             );
         }
@@ -344,7 +351,7 @@ async fn route_answers_keep_the_native_page_captured_at_start() {
 
     let mut cert =
         std::pin::pin!(proxy.check_certificate("fixture".into(), true, String::new(), false));
-    assert!(futures_util::poll!(&mut cert).is_pending());
+    assert!(poll_once(cert.as_mut()).await.is_pending());
     invoke(
         &owner,
         "rdp_proxy_answer",
@@ -355,7 +362,7 @@ async fn route_answers_keep_the_native_page_captured_at_start() {
 
     // The route was answered before reset. Even a delayed managed callback holds the retired page.
     let mut accepted = std::pin::pin!(proxy.upstream());
-    assert!(futures_util::poll!(&mut accepted).is_pending());
+    assert!(poll_once(accepted.as_mut()).await.is_pending());
     let gateway = json!({"kind":"gateway","via":{"kind":"sshTcp","client":31,"host":"gateway.invalid","port":443},
         "gateway":{"host":"gateway.invalid","port":443}, "target":{"host":"target.invalid","port":3389},
         "account":{"username":"fixture","password":"","domain":""}});
@@ -367,7 +374,7 @@ async fn route_answers_keep_the_native_page_captured_at_start() {
     .unwrap();
     let (number, route) = accepted.await.unwrap();
     let mut outstanding = std::pin::pin!(proxy.upstream());
-    assert!(futures_util::poll!(&mut outstanding).is_pending());
+    assert!(poll_once(outstanding.as_mut()).await.is_pending());
     first_page.retired.store(true, Ordering::Relaxed);
     proxies.reset("first");
     assert_eq!(
