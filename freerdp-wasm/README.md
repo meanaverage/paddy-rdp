@@ -4,6 +4,18 @@ The FreeRDP and WinPR 3.34.1 assets in Tabby RDP v0.7.0 initialize in a dedicate
 browser worker in an isolated origin. Their launcher includes a browser-worker path.
 Tabby's separate IPC and socket adapter depends on Node and Electron.
 
+## Packaged assets
+
+`rdp-plugin/vendor/freerdp/` holds the unmodified release launcher, Wasm,
+`BUILD.json`, six notices in `licenses/`, and the release's top-level MIT
+`LICENSE`. `node scripts/check-rdp-assets.mjs` verifies each required path and
+its pinned SHA-256 alongside the IronRDP check.
+
+Paddy's RDP build stages the directory at `<work>/tabby-rdp/vendor/freerdp/`.
+The page build copies it to `<page>/plugins/tabby-rdp/vendor/freerdp/` as part of
+the existing vendor copy. This uses the committed bytes with no download or
+FreeRDP toolchain. `--without-rdp` skips the RDP asset check and copy.
+
 ## Released assets
 
 Fetch the release into a private scratch directory outside the component checkout.

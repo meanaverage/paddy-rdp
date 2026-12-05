@@ -1,3 +1,7 @@
 # Vendor and reference hashes describe the committed bytes on every platform.
 * text=auto eol=lf
 *.wasm binary
+# Preserve the upstream FreeRDP release bytes, including license whitespace.
+rdp-plugin/vendor/freerdp/** -text
+rdp-plugin/vendor/freerdp/licenses/Emscripten-LICENSE -whitespace
+rdp-plugin/vendor/freerdp/licenses/LibreSSL-LICENSE -whitespace
