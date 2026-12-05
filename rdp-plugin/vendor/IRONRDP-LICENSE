@@ -1,5 +1,5 @@
 vendor/iron-remote-desktop*.js and vendor/ironrdp_web_bg.wasm are built from IronRDP
-(https://github.com/Devolutions/IronRDP) at commit 9b151c4c2e47c6014e1e8e55909d4180aa8bdb99 with the patches in
+(https://github.com/Devolutions/IronRDP) at commit 475e5d534f0afa080e51b940caf3d7c1f9d6ec6c with the patches in
 ironrdp/patches applied. IronRDP is dual-licensed under MIT or Apache-2.0; its MIT license follows.
 
 Permission is hereby granted, free of charge, to any

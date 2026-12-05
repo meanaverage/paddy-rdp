@@ -4323,6 +4323,8 @@ export class RemoteDesktopService {
             el.setAttribute('scale', this.screenScale() === 3 ? 'real' : 'fit')
             el.setAttribute('flexcenter', 'true')
             el.module = rdp.Backend
+            // The native clipboard bridge reads rich formats without WebKit’s Paste menu.
+            el.nativeClipboard = true
             const ready = new Promise<any>(resolve => el.addEventListener('ready', (e: CustomEvent) => resolve(e.detail.irgUserInteraction), { once: true }))
             session.host.replaceChildren(el)
             // The element only gets ready in the page: one whose desktop was closed meanwhile (the layer gone) never does.

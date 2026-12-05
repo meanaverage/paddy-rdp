@@ -24,4 +24,5 @@ jobs:
         with:
           node-version: '24'
       - run: node scripts/check-rdp-assets.mjs
+      - run: node --test scripts/ironrdp.test.mjs
       - run: node scripts/check-sdk.mjs

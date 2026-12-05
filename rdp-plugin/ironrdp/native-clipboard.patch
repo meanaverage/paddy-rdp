@@ -1,0 +1,147 @@
+Allow the native clipboard bridge to use rich clipboard formats in WebKit.
+
+Paddy supplies clipboard methods that use host IPC without the browser
+Paste menu. Retain full formats for that element when WebKit has no
+clipboard-read permission query. Preserve reported permission and keep
+the existing read, focus and lifetime checks.
+
+diff --git a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
+--- a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
++++ b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
+@@ -29,11 +29,13 @@
+         verbose,
+         flexcenter,
+         module,
++        nativeClipboard = false,
+     }: {
+         scale: string;
+         verbose: 'true' | 'false';
+         flexcenter: string;
+         module: RemoteDesktopModule;
++        nativeClipboard?: boolean;
+     } = $props();
+
+     let isVisible = $state(false);
+@@ -351,7 +353,7 @@
+             return;
+         }
+         try {
+-            await clipboardService.initClipboard();
++            await clipboardService.initClipboard(nativeClipboard);
+         } catch (err) {
+             loggingService.error('Clipboard initialization failed: ' + err);
+         }
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -214,7 +214,7 @@
+         this.stopMonitoring();
+     }
+
+-    async initClipboard() {
++    async initClipboard(nativeClipboard = false) {
+         // Clipboard API is available only in secure contexts (HTTPS).
+         if (!window.isSecureContext) {
+             this.remoteDesktopService.emitWarningEvent('Clipboard is available only in secure contexts (HTTPS).');
+@@ -251,7 +251,9 @@
+                     // so it must not be probed during initialization or polled in the background.
+                     // When autoClipboard is disabled, keep Full mode so manual saveRemoteClipboardData()
+                     // and sendClipboardData() retain image/HTML ClipboardItem support.
+-                    if (this.remoteDesktopService.autoClipboard) {
++                    // A native host can supply clipboard methods that do not require this browser gesture.
++                    // Only a successful read from those methods can still send data to the server.
++                    if (this.remoteDesktopService.autoClipboard && nativeClipboard !== true) {
+                         this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
+                     }
+                 } else {
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+--- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+@@ -30,7 +30,11 @@
+ } as unknown as RemoteDesktopModule;
+
+ // `host`: the session's element, its canvas in the element's shadow root as in the web component.
+-async function started(host?: HTMLElement, autoClipboard = true): Promise<{ service: RemoteDesktopService; clipboard: ClipboardService }> {
++async function started(
++    host?: HTMLElement,
++    autoClipboard = true,
++    nativeClipboard = false,
++): Promise<{ service: RemoteDesktopService; clipboard: ClipboardService }> {
+     const service = new RemoteDesktopService(module);
+     service.setEnableAutoClipboard(autoClipboard);
+     if (host) {
+@@ -39,7 +43,7 @@
+         service.setCanvas(canvas);
+     }
+     const clipboard = new ClipboardService(service, module);
+-    await clipboard.initClipboard();
++    await clipboard.initClipboard(nativeClipboard);
+     service.sessionStartedObservable.publish(null);
+     return { service, clipboard };
+ }
+@@ -1769,6 +1773,65 @@
+         clipboard.dispose();
+     });
+
++    it.each([false, true])('only monitors a native clipboard with no WebKit permission query (%s)', async (nativeClipboard) => {
++        vi.stubGlobal('navigator', {
++            ...navigator,
++            userAgent: 'Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15',
++            permissions: { query: vi.fn().mockRejectedValue(new TypeError('Unsupported permission')) },
++        });
++        const { service, clipboard } = await started(undefined, true, nativeClipboard);
++        expect(reads).not.toHaveBeenCalled();
++
++        remoteCopies(service, 'remote content');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(nativeClipboard ? 1 : 0);
++        expect(written).toEqual(nativeClipboard ? ['remote content'] : []);
++        expect(clipboard.hasRemoteClipboardData()).toBe(!nativeClipboard);
++        clipboard.dispose();
++    });
++
++    it('keeps incoming copies active while a native clipboard read is rejected', async () => {
++        vi.stubGlobal('navigator', {
++            ...navigator,
++            userAgent: 'Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15',
++            permissions: { query: vi.fn().mockRejectedValue(new TypeError('Unsupported permission')) },
++        });
++        vi.spyOn(console, 'warn').mockImplementation(() => {});
++        const { service, clipboard } = await started(undefined, true, true);
++        const sent = vi.spyOn(service, 'onClipboardChanged');
++        const denied = new DOMException('Clipboard read denied', 'NotAllowedError');
++        reads.mockRejectedValue(denied);
++
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(1);
++        await expect(clipboard.sendClipboardData()).rejects.toMatchObject({ backtrace: expect.any(Function) });
++        expect(sent).not.toHaveBeenCalled();
++        remoteCopies(service, 'incoming works');
++        await tick();
++        expect(written).toEqual(['incoming works']);
++        clipboard.dispose();
++    });
++
++    it('honors a reported read denial for the native clipboard until the permission actually changes', async () => {
++        const permission = Object.assign(new EventTarget(), { state: 'denied' });
++        vi.stubGlobal('navigator', {
++            ...navigator,
++            userAgent: 'Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15',
++            permissions: { query: vi.fn().mockResolvedValue(permission) },
++        });
++        const { service, clipboard } = await started(undefined, true, true);
++        remoteCopies(service, 'incoming before grant');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(written).toEqual(['incoming before grant']);
++        expect(reads).not.toHaveBeenCalled();
++
++        permission.state = 'granted';
++        permission.dispatchEvent(new Event('change'));
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(1);
++        clipboard.dispose();
++    });
++
+     it('only the focused session reads the local clipboard', async () => {
+         const [first, second] = [sessionElement(), sessionElement()];
+         const one = await started(first);
