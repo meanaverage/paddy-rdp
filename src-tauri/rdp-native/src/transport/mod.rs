@@ -9,6 +9,9 @@
 //! Shared folders live beside it (drives.rs). Streaming downloads use the page-owned file bridge in files.rs.
 //! These commands are bundled with the built-in Remote Desktop plugin.
 mod drives;
+// The isolated-view and peer-trust bridges must be wired before dispatch can start a FreeRDP attempt.
+#[allow(dead_code)]
+mod free_rdp;
 mod gateway;
 mod ntlm;
 #[cfg(test)]
@@ -217,6 +220,7 @@ impl Drop for Running {
 struct ProxyTable {
     running: HashMap<u32, Running>,
     generations: HashMap<String, u64>,
+    free_rdp: free_rdp::Attempts,
 }
 
 impl ProxyTable {
@@ -235,10 +239,22 @@ impl ProxyTable {
 #[derive(Default)]
 pub struct Proxies {
     next: AtomicU32,
-    table: Mutex<ProxyTable>,
+    table: Arc<Mutex<ProxyTable>>,
+}
+
+struct PageReceipt {
+    owner: String,
+    generation: u64,
+    ssh: Arc<dyn SshPage>,
 }
 
 impl Proxies {
+    fn capture_page(&self, owner: String, host: &dyn SshHost) -> PageReceipt {
+        let generation = self.generation(&owner);
+        let ssh = host.capture(&owner);
+        PageReceipt { owner, generation, ssh }
+    }
+
     fn generation(&self, owner: &str) -> u64 {
         *self.table.lock().unwrap().generations.entry(owner.into()).or_default()
     }
@@ -259,6 +275,7 @@ impl Proxies {
         let retired: Vec<Running> = {
             let mut table = self.table.lock().unwrap();
             *table.generations.entry(owner.into()).or_default() += 1;
+            table.free_rdp.retire(owner);
             let ids: Vec<u32> = table
                 .running
                 .iter()
@@ -300,8 +317,7 @@ fn start_proxy_with<R: Runtime, F>(
         resolver.reject("RDP SSH host state is not managed");
         return;
     };
-    let generation = proxies.generation(&owner);
-    let ssh = host.0.capture(&owner);
+    let PageReceipt { owner, generation, ssh } = proxies.capture_page(owner, host.0.as_ref());
     resolver.respond_async(async move {
         let item = |key| CommandItem { plugin: None, name: "rdp_proxy_start", key, message: &message, acl: &acl };
         let autologon = CommandArg::from_command(item("autologon"))?;

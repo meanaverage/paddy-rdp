@@ -29,7 +29,7 @@ fn invoke(view: &WebviewWindow<MockRuntime>, command: &str, body: Value) -> Resu
     get_ipc_response(view, request(command, body)).map(|body| body.deserialize().unwrap())
 }
 
-async fn poll_once<F: std::future::Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+pub(super) async fn poll_once<F: std::future::Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
