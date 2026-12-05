@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -15,6 +16,7 @@ const source = process.env.PADDY_DEFERRED_SOURCE
 const artifacts = process.env.PADDY_DEFERRED_ARTIFACTS
 const emsdk = process.env.PADDY_DEFERRED_EMSDK
 const archives = process.env.PADDY_DEFERRED_ARCHIVES
+const settingsSource = '.qa/freerdp-wasm/freerdp/libfreerdp/common/settings_getters.c'
 
 async function inScratch (action) {
     const scratch = await mkdtemp(join(tmpdir(), 'paddy-fixture-test-'))
@@ -68,7 +70,7 @@ test('guarded check rejects mixed modes and still requires a private copy', () =
 })
 
 test('fixture build rejects each protected root and its aliases', async () => {
-    assert.ok(source, 'Set PADDY_DEFERRED_SOURCE to the retained Tabby RDP checkout')
+    assert.ok(source && emsdk && archives, 'Set PADDY_DEFERRED_SOURCE, PADDY_DEFERRED_EMSDK and PADDY_DEFERRED_ARCHIVES')
     await inScratch(async scratch => {
         const linked = join(scratch, 'retained')
         const sdk = join(scratch, 'sdk')
@@ -76,6 +78,14 @@ test('fixture build rejects each protected root and its aliases', async () => {
         await symlink(source, linked, 'dir')
         await mkdir(sdk)
         await mkdir(inputArchives)
+        for (const [name, root] of [['upstream', source], ['emsdk', emsdk], ['archive', archives]]) {
+            const alias = join(scratch, name)
+            await symlink(root, alias, 'dir')
+            for (const destination of [root, alias]) {
+                rejectsBuild([source, emsdk, archives, destination, mode],
+                    /Use a private fixture build directory outside the component and its inputs/)
+            }
+        }
         for (const path of [component, ...[component, linked, sdk, inputArchives].map(root => join(root, 'fixture-output'))]) {
             rejectsBuild([source, sdk, inputArchives, path, mode],
                 /Use a private fixture build directory outside the component and its inputs/)
@@ -103,8 +113,8 @@ test('fixture build rejects each protected root and its aliases', async () => {
     })
 })
 
-test('nested fixture export applies both patches before the compiler runs', async () => {
-    assert.ok(source && emsdk && archives, 'Set PADDY_DEFERRED_SOURCE, PADDY_DEFERRED_EMSDK and PADDY_DEFERRED_ARCHIVES')
+test('nested fixture export applies all patches before the compiler runs', async () => {
+    assert.ok(source && emsdk && archives && artifacts, 'Set the retained fixture inputs and rebuilt artifact directory')
     await inScratch(async scratch => {
         const outer = join(scratch, 'private-repo')
         execFileSync('git', ['init', '-q', outer])
@@ -140,6 +150,10 @@ done
             'exported recipe applied the FreeRDP RAIL startup guard')
         assert.match(client, /#if defined\(CHANNEL_RAIL_CLIENT\)\n\s+rail_ipc_free\(cctx->railIpc\)/,
             'exported recipe applied the FreeRDP RAIL cleanup guard')
+        const manifest = JSON.parse(await readFile(join(artifacts, 'BUILD.json'), 'utf8'))
+        const actualSettings = createHash('sha256').update(await readFile(join(output, settingsSource))).digest('hex')
+        assert.equal(actualSettings, manifest.buildSources[settingsSource],
+            'exported recipe applied the exact FreeRDP credential settings override')
     })
 })
 
@@ -166,6 +180,17 @@ for (const [name, change] of [
         await assert.rejects(readFixtureArtifacts(scratch), /Expected a credential-deferred-v1 Worker build/)
     }))
 }
+
+test('artifact admission accepts the exact rebuilt FreeRDP fixture', async () => {
+    assert.ok(artifacts, 'Set PADDY_DEFERRED_ARTIFACTS to the rebuilt credential fixture assets')
+    const assets = await readFixtureArtifacts(artifacts)
+    assert.deepEqual([...assets.keys()], ['tabby-freerdp.js', 'tabby-freerdp.wasm'])
+})
+
+test('artifact admission rejects mismatched compiled FreeRDP settings provenance', () =>
+    fixtureInputs(manifest => { manifest.buildSources[settingsSource] = 'other' }, async scratch => {
+        await assert.rejects(readFixtureArtifacts(scratch), { message: 'Fixture FreeRDP settings source mismatch' })
+    }))
 
 for (const [name, change] of [
     ['../build.mjs', manifest => { manifest.wrapperSHA256 = 'other' }],

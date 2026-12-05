@@ -50,6 +50,7 @@ for (const [name, interrupt, message, waitingForEvent] of [
         mock.method(AbortSignal, 'timeout', () => deadline.signal)
         const memory = new SharedArrayBuffer(134_217_728)
         const outputAddress = 2 * 1024 * 1024
+        const evidenceAddress = outputAddress * 2
         const input = new Int32Array(memory, 0, 3)
         const output = new Int32Array(memory, outputAddress, 3)
         const shutdown = []
@@ -61,7 +62,7 @@ for (const [name, interrupt, message, waitingForEvent] of [
         const settled = partialInput(() => {
             queueMicrotask(() => worker.onmessage({ data: {
                 type: 'ready', memory, inputAddress: 0, outputAddress,
-                evidenceAddress: outputAddress * 2, created: 16, active: 16,
+                evidenceAddress, created: 16, active: 16,
             } }))
             return worker
         }).then(() => { result = 'resolved' }, error => { result = error.message })
@@ -71,6 +72,8 @@ for (const [name, interrupt, message, waitingForEvent] of [
         if (!waitingForEvent) {
             const partial = Atomics.waitAsync(input, 1, 11).value
             Atomics.store(input, 0, 11)
+            // Waiting sample for the three absent credentials, before publishing 'w'.
+            new Uint32Array(memory, evidenceAddress + 7 * 4, 3).set([1, 1, 1])
             new Uint8Array(memory, outputAddress + 12, 11).set([0x77, 0, 0, 0, 6, 1, 0, 0, 0, 1, 0])
             Atomics.store(output, 1, 11)
             Atomics.notify(output, 1)

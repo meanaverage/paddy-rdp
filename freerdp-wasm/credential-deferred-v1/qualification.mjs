@@ -6,9 +6,15 @@ const next = [1, 0, 0, 0, 2, 1]
 const successor = [1, 0, 0, 0, 3, 1]
 const key = [0x30, 0x04, 0x02, 0x02, 0x00, 0xa7]
 const nextKey = [0x30, 0x04, 0x02, 0x02, 0x00, 0xb9]
-const untouched = [0, 0, 0, 0, 0, 0]
-// The last word holds the presence bits for Username, Password and Domain.
-const installed = [1, 1, 1, 0, 0, 0b010]
+// Each state lists Username, Password and Domain. Zero means no native sample.
+const unsampled = [0, 0, 0]
+const absent = [1, 1, 1]
+const installed = [1, 2, 1]
+const phases = ['waiting', 'approved', 'before installation', 'installed', 'settled']
+// Field, supplied byte length, requested category, allowed, success, stored category.
+const passwordWrite = [2, 14, 2, 1, 1, 2]
+const writeWords = 8 * passwordWrite.length
+const evidenceWords = 7 + 3 * phases.length + writeWords
 
 function expect (actual, expected, message) {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -28,6 +34,9 @@ class Attempt {
     constructor (worker, sessions) {
         this.worker = worker
         this.sessions = sessions
+        this.transcript = []
+        this.sawWaiting = false
+        this.sawApproval = false
         this.ready = Promise.withResolvers()
         this.exit = Promise.withResolvers()
         this.failure = Promise.withResolvers()
@@ -52,7 +61,7 @@ class Attempt {
         const { memory, inputAddress, outputAddress, evidenceAddress, created, active } = ready
         expect([memory.byteLength, created, active], [134_217_728, 16, 16], 'bounded Worker startup')
         this.generation = this.sessions.attach(memory, inputAddress, outputAddress)
-        this.evidence = new Uint32Array(memory, evidenceAddress, untouched.length)
+        this.evidence = new Uint32Array(memory, evidenceAddress, evidenceWords)
         this.input = new Uint32Array(memory, inputAddress, 3)
         this.published = new Uint8Array(memory, inputAddress + 12, 1024)
         this.output = new Uint32Array(memory, outputAddress, 3)
@@ -60,7 +69,11 @@ class Attempt {
     }
 
     async send (bytes) {
+        const start = Atomics.load(this.input, 1)
         expect(await this.sessions.input(this.generation, Uint8Array.from(bytes)), 'stored', 'input publication')
+        const published = [...this.published.subarray(start, Atomics.load(this.input, 1))]
+        expect(published, bytes, 'published input bytes')
+        this.transcript.push(['input', published])
     }
 
     async event (expected) {
@@ -73,6 +86,7 @@ class Attempt {
             expect(this.sessions.consumeOutput(receipt, chunk => bytes.push(...chunk)), true, 'fixture output credit')
         }
         expect(bytes, expected, 'native event bytes')
+        this.transcript.push(['output', bytes])
     }
 
     async drainInput () {
@@ -86,12 +100,14 @@ class Attempt {
     async wait (binding = first) {
         await this.send(frame('d', binding))
         await this.event(frame('w', binding))
+        this.sawWaiting = true
         this.beforeCredentials('waiting')
     }
 
     async approve (binding = first) {
         await this.send(frame('a', binding))
         await this.event(frame('a', binding))
+        this.sawApproval = true
         this.beforeCredentials('approved without credentials')
     }
 
@@ -101,15 +117,30 @@ class Attempt {
             count + Number(marker.every((byte, index) => bytes[offset + index] === byte)), 0)
     }
 
-    nativeEvidence (expected, state) {
-        const actual = Array.from(this.evidence, (_, index) => Atomics.load(this.evidence, index))
-        expect(actual.at(-1), expected.at(-1), `${state} native credential settings`)
-        expect(actual.slice(0, -1), expected.slice(0, -1), `${state} native boundaries`)
+    nativeEvidence (state, delivered, settled = false) {
+        const [username, password, domain, unexpected, keys, auth, sockets, ...words] =
+            Array.from(this.evidence, (_, index) => Atomics.load(this.evidence, index))
+        const expected = [
+            this.sawWaiting ? absent : unsampled,
+            this.sawApproval ? absent : unsampled,
+            delivered ? absent : unsampled,
+            delivered ? installed : unsampled,
+            settled && this.sawWaiting ? (delivered ? installed : absent) : unsampled,
+        ]
+        for (const [index, phase] of phases.entries()) {
+            expect(words.slice(3 * index, 3 * (index + 1)), expected[index], `${phase} native credential settings`)
+        }
+        expect([username, password, domain], delivered ? [0, 1, 0] : [0, 0, 0], `${state} native credential attempt counts`)
+        expect(unexpected, 0, `${state} unexpected native credential write`)
+        expect([keys, auth, sockets], [Number(delivered), 0, 0], `${state} native key, auth and socket counts`)
+        const writes = delivered ? passwordWrite : []
+        expect(words.slice(phases.length * 3), [...writes, ...Array(writeWords - writes.length).fill(0)],
+            `${state} native credential write records`)
     }
 
     beforeCredentials (state) {
         expect(this.markerPublications(), 0, `${state} marker publications`)
-        this.nativeEvidence(untouched, state)
+        this.nativeEvidence(state, false)
         this.emptyOutput()
     }
 
@@ -117,14 +148,14 @@ class Attempt {
         expect(Atomics.load(this.output, 1) - Atomics.load(this.output, 0), 0, 'unexpected IPC output bytes')
     }
 
-    async exitWith (code, counts = untouched) {
+    async exitWith (code, delivered = false) {
         const unexpectedOutput = this.sessions.output(this.generation).then(receipt => {
             if (receipt === 'stale') return this.exit.promise
             throw new Error('unexpected IPC output before exit')
         })
         const event = await Promise.race([this.exit.promise, unexpectedOutput])
         expect([event.code, event.created, event.active], [code, 16, 0], 'native exit and pthread cleanup')
-        this.nativeEvidence(counts, 'settled')
+        this.nativeEvidence('settled', delivered, true)
         this.emptyOutput()
     }
 
@@ -152,9 +183,14 @@ async function run (openWorker, scenario, sessions = new FixtureSessions()) {
 async function installedPassword (attempt, binding, expectedKey) {
     await attempt.send(password(binding))
     await attempt.event(frame('k', [...binding, ...expectedKey]))
+    expect(attempt.transcript, [
+        ['input', frame('d', binding)], ['output', frame('w', binding)],
+        ['input', frame('a', binding)], ['output', frame('a', binding)],
+        ['input', password(binding)], ['output', frame('k', [...binding, ...expectedKey])],
+    ], 'observed credential and key frame order')
     expect(Atomics.load(attempt.input, 0), Atomics.load(attempt.input, 1), 'native consumed the complete credential frame')
     expect(attempt.markerPublications(), 1, 'one ring publication')
-    attempt.nativeEvidence(installed, 'after delivery')
+    attempt.nativeEvidence('after delivery', true)
 }
 
 export const cases = new Map([
@@ -164,7 +200,7 @@ export const cases = new Map([
             await attempt.approve()
             await installedPassword(attempt, first, key)
             attempt.close()
-            await attempt.exitWith(0, installed)
+            await attempt.exitWith(0, true)
         })
     }],
     ['duplicate credential delivery cannot write twice', async open => {
@@ -173,7 +209,7 @@ export const cases = new Map([
             await attempt.approve()
             await installedPassword(attempt, first, key)
             await attempt.send(password())
-            await attempt.exitWith(2, installed)
+            await attempt.exitWith(2, true)
             expect(attempt.markerPublications(), 2, 'both injected deliveries reached the ring')
         })
     }],
@@ -274,7 +310,7 @@ export const cases = new Map([
             await attempt.approve(successor)
             await installedPassword(attempt, successor, nextKey)
             attempt.close()
-            await attempt.exitWith(0, installed)
+            await attempt.exitWith(0, true)
         }, sessions)
     }],
 ])

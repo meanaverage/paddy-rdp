@@ -158,12 +158,13 @@ node --test freerdp-wasm/credential-deferred-v1/*.test.mjs
 
 The pinned recipe checks the Emscripten version and the three archive hashes
 and verifies the configured FreeRDP and WinPR versions. `BUILD.json` includes
-the release identity, wrapper digest, patch digest, effective fixture source and
-recipe digests, and the JavaScript and Wasm SHA-256 hashes. The test launchers
+the release identity, wrapper digest, patch digest, digests of the fixture entry
+point, effective FreeRDP settings source and recipe, and the JavaScript and Wasm SHA-256 hashes. The test launchers
 match the manifest to the local wrapper and fixture sources and verify both
 artifacts before loading them together. The wrapper resolves filesystem aliases
-before protecting the component and its build inputs. Both patches run in the
-fresh export independently of any enclosing Git checkout.
+before protecting the component and its build inputs. The fixture patch edits the
+copied recipe, which patches the settings source after unpacking the verified
+FreeRDP archive. The patches run independently of any enclosing Git checkout.
 
 ### Native and worker boundaries
 
@@ -185,11 +186,20 @@ For example, generation 1 and peer 0 return
 `6b 00 00 00 0c 01 00 00 00 01 00 30 04 02 02 00 a7`.
 
 The launcher runs cases over the real shared rings with the existing slab,
-credit and detach controls. It inspects published bytes before approval and
-after delivery. Native readbacks observe Username, Password and Domain before
-approval, after approval without credentials, and when the attempt settles.
-Separate counters record ordinary setter calls, successful dummy password
-readback, successful library key dispatch, transport writes and socket attempts.
+credit and detach controls. It checks exact ring bytes and the sequence of input
+and output frames. The observer is bound to the attempt's settings object. It
+reads Username, Password and Domain while waiting, after approval, before and
+after installation, and immediately before freeing the context. Shared evidence
+distinguishes absent, empty, exact marker and other values.
+
+The fixture instruments the credential cases in both FreeRDP string dispatches.
+The ordinary and length-aware setters and copy/reset callers reach the copy
+dispatch. The UTF-16 conversion path can reach the owned-string dispatch. The
+observer counts every attempt and retains a sticky unexpected-write flag and
+the first eight records with field, length, requested category, authorization,
+setter result and stored category. A fully validated credential frame opens one
+slot for installing the fixed dummy password. Key dispatch, transport writes
+and socket attempts have separate counters.
 A refusal or bad frame terminates the attempt. EOF before delivery leaves the
 settings untouched. A deadline or Worker error detaches both rings and terminates
 the Worker even if a ring wait is pending. A replacement receives a fresh native

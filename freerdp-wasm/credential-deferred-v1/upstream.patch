@@ -1,12 +1,74 @@
 diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
 --- a/native/CMakeLists.txt
 +++ b/native/CMakeLists.txt
-@@ -22,3 +22,7 @@
+@@ -21,3 +21,5 @@
+ endif()
 -add_executable(tabby-freerdp main.c)
 +add_executable(tabby-freerdp paddy-credential-deferred-v1.c)
 +target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/libfreerdp)
-+target_link_options(tabby-freerdp PRIVATE
-+    "-Wl,--wrap=freerdp_settings_set_string" "-Wl,--wrap=socket"
-+    "-Wl,--wrap=transport_get_public_key")
++target_link_options(tabby-freerdp PRIVATE "-Wl,--wrap=socket" "-Wl,--wrap=transport_get_public_key")
  if(FREERDP_SOURCE_DIR)
-     target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/include
+diff --git a/scripts/build-freerdp-wasm.mjs b/scripts/build-freerdp-wasm.mjs
+--- a/scripts/build-freerdp-wasm.mjs
++++ b/scripts/build-freerdp-wasm.mjs
+@@ -49,2 +49,5 @@
+ run('git', ['apply', '--directory=.qa/freerdp-wasm/freerdp', railPatch])
++const fixtureSettings = '.qa/freerdp-wasm/freerdp/libfreerdp/common/settings_getters.c'
++run('git', ['apply', '--unidiff-zero', '--directory=.qa/freerdp-wasm/freerdp',
++    'native/patches/credential-deferred-v1.patch'])
+ const build = configure('freerdp', join(root, 'native'), [`-DFREERDP_SOURCE_DIR=${sourceDir}`, `-DOPENSSL_ROOT_DIR=${prefix}`])
+@@ -62,3 +65,3 @@
+ writeFileSync(join(destination, 'licenses/Unicode-NOTICE'), unicode + '\n')
+-const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs', railPatch]
++const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs', railPatch, fixtureSettings]
+ const files = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)])
+diff --git a/native/patches/credential-deferred-v1.patch b/native/patches/credential-deferred-v1.patch
+new file mode 100644
+--- /dev/null
++++ b/native/patches/credential-deferred-v1.patch
+@@ -0,0 +1,45 @@
++diff --git a/libfreerdp/common/settings_getters.c b/libfreerdp/common/settings_getters.c
++--- a/libfreerdp/common/settings_getters.c
+++++ b/libfreerdp/common/settings_getters.c
++@@ -55,0 +56,23 @@
+++/* The fixture observes the field-specific update with the real setter outcome. */
+++uint32_t tabby_fixture_credential_begin(const rdpSettings* settings, FreeRDP_Settings_Keys_String id,
+++                                       const char* next, size_t length);
+++void tabby_fixture_credential_end(uint32_t ticket, BOOL ok, const char* stored);
+++
+++static BOOL fixture_credential_owned(rdpSettings* settings, FreeRDP_Settings_Keys_String id,
+++                                     char** current, char* next, size_t len)
+++{
+++	const uint32_t ticket = tabby_fixture_credential_begin(settings, id, next, len);
+++	const BOOL ok = update_string_(current, next, len);
+++	tabby_fixture_credential_end(ticket, ok, *current);
+++	return ok;
+++}
+++
+++static BOOL fixture_credential_copy(rdpSettings* settings, FreeRDP_Settings_Keys_String id,
+++                                    char** current, const char* next, size_t len, BOOL cleanup)
+++{
+++	const uint32_t ticket = tabby_fixture_credential_begin(settings, id, next, len);
+++	const BOOL ok = update_string_copy_(current, next, len, cleanup);
+++	tabby_fixture_credential_end(ticket, ok, *current);
+++	return ok;
+++}
+++
++@@ -3625 +3648 @@
++-			return update_string_(&settings->Domain, cnv.c, len);
+++			return fixture_credential_owned(settings, id, &settings->Domain, cnv.c, len);
++@@ -3751 +3774 @@
++-			return update_string_(&settings->Password, cnv.c, len);
+++			return fixture_credential_owned(settings, id, &settings->Password, cnv.c, len);
++@@ -3871 +3894 @@
++-			return update_string_(&settings->Username, cnv.c, len);
+++			return fixture_credential_owned(settings, id, &settings->Username, cnv.c, len);
++@@ -4002 +4025 @@
++-			return update_string_copy_(&settings->Domain, cnv.cc, len, cleanup);
+++			return fixture_credential_copy(settings, id, &settings->Domain, cnv.cc, len, cleanup);
++@@ -4132 +4155 @@
++-			return update_string_copy_(&settings->Password, cnv.cc, len, cleanup);
+++			return fixture_credential_copy(settings, id, &settings->Password, cnv.cc, len, cleanup);
++@@ -4254 +4277 @@
++-			return update_string_copy_(&settings->Username, cnv.cc, len, cleanup);
+++			return fixture_credential_copy(settings, id, &settings->Username, cnv.cc, len, cleanup);
