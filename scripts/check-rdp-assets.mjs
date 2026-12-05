@@ -5,15 +5,33 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 const root = fileURLToPath(new URL('../rdp-plugin/', import.meta.url))
+
+// The shipped files and local patch inputs documented in rdp-plugin/README.md.
+const requiredIronRDPFiles = [
+    'vendor/iron-remote-desktop.js',
+    'vendor/iron-remote-desktop-rdp.js',
+    'vendor/ironrdp-factory.js',
+    'vendor/ironrdp_web_bg.wasm',
+    'vendor/IRONRDP-LICENSE',
+    'ironrdp/native-clipboard.patch',
+    'ironrdp/permission-and-recovery.patch',
+    'ironrdp/guarded-clipboard.patch',
+]
+const remaining = new Set(requiredIronRDPFiles)
 let checked = 0
 for (const line of fs.readFileSync(path.join(root, 'vendor/SHA256SUMS'), 'utf8').split(/\r?\n/)) {
     const match = /^([a-f0-9]{64})\s+(vendor\/[^\s]+|ironrdp\/[^/\s]+\.patch)$/.exec(line)
     if (!match) continue
-    const actual = createHash('sha256').update(fs.readFileSync(path.join(root, match[2]))).digest('hex')
-    if (actual !== match[1]) throw new Error(`RDP asset or patch differs from its manifest: ${match[2]}`)
+    const [, expected, file] = match
+    if (requiredIronRDPFiles.includes(file) && !remaining.delete(file)) {
+        throw new Error(`Duplicate SHA-256 entry for ${file} in vendor/SHA256SUMS`)
+    }
+    const actual = createHash('sha256').update(fs.readFileSync(path.join(root, file))).digest('hex')
+    if (actual !== expected) throw new Error(`RDP asset or patch differs from its manifest: ${file}`)
     checked++
 }
-if (!checked) throw new Error('The RDP asset manifest lists no vendor assets')
+const [missing] = remaining
+if (missing) throw new Error(`Missing SHA-256 entry for ${missing} in vendor/SHA256SUMS`)
 console.log(`Verified ${checked} RDP assets and patches`)
 
 // Tabby RDP v0.7.0 (908ebc6edafb24584d40e267a0eb11b0cb0eaa94).
