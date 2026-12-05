@@ -52,7 +52,7 @@ e042336d0280c73e4e6b1f221c9f39d3b1d5595f3c14d6ceaf756db149a2fdd1  ironrdp/patche
 # Paddy applies these patches after the release patch series.
 7ee7b95291238597bb05c9741080931d878771678879519b632e362f578c01c0  ironrdp/native-clipboard.patch
 c72f9e077e7ae19ed4bbcfc227d67a757465a6ce3b2287d5a89e55ad6e431f6a  ironrdp/permission-and-recovery.patch
-c8654c781682dff2aae481731c60b4805e4e4960e89784d7b5c40c24ab7955a1  ironrdp/guarded-clipboard.patch
+3928ecd31603008ecfeecf776005b5c14ac1eea0afe6604319c59c5536d70772  ironrdp/guarded-clipboard.patch
 # Unmodified Tabby RDP v0.7.0 asset SHA-256 values:
 # iron-remote-desktop.js: 2be4c5adc5743a75498980816f9f33d1c1ba6dce4c3f32f157621eeb50620712
 # iron-remote-desktop-rdp.js: 24b91410116d19001b7617335987eb2ba98c69c38f81d409a13b933e8e85396b
@@ -61,6 +61,6 @@ c8654c781682dff2aae481731c60b4805e4e4960e89784d7b5c40c24ab7955a1  ironrdp/guarde
 # Assets shipped by Paddy:
 e34909865f8cf7f11268c65a18b47dde30067a1afb73560798e1371f30a5fe76  vendor/IRONRDP-LICENSE
 5f6ddd7f2e485e4913262d4772eaab485450228e845a4ad0b1d0d4439e215acc  vendor/iron-remote-desktop-rdp.js
-b40d3f0db2643ec7aedd8345e96f183864541494939358f723c869eafde665a4  vendor/iron-remote-desktop.js
+7d6530ca38b3935d194251313222b5213c7a6f57599f956a37cb95e51e7dc81e  vendor/iron-remote-desktop.js
 bbddb893fb707a743825717a5d458b2a3f60fe060b8163207ccb3ac5372f68b3  vendor/ironrdp_web_bg.wasm
 7e8c0132caab2243cd87754bb526a37110cd86e171d274f3bb077d3ddda7d51a  vendor/ironrdp-factory.js
