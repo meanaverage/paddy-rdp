@@ -65,6 +65,19 @@ test('refuses oversized or empty input slabs before publishing bytes', async t =
     await assert.rejects(owner.input(generation, new Uint8Array(0)), /size bound/)
     await assert.rejects(owner.input(generation, new ArrayBuffer(1)), /size bound/)
     assert.deepEqual(Array.from(input), [0, 0, 0])
+    assert.equal(await owner.input(generation, Uint8Array.of(7)), 'stored', 'well-formed input works after rejection')
+})
+
+test('publishes input bytes and the write cursor before waking the reader', async t => {
+    const { owner, generation, input, inputBytes } = fixture(t)
+    const notifications = []
+    const notify = Atomics.notify
+    t.mock.method(Atomics, 'notify', (marks, index) => {
+        notifications.push([marks.buffer === input.buffer, marks.byteOffset, index, Atomics.load(marks, index), inputBytes[0]])
+        return notify(marks, index)
+    })
+    assert.equal(await owner.input(generation, Uint8Array.of(7)), 'stored')
+    assert.deepEqual(notifications, [[true, 0, 1, 1, 7]], 'input notification sees the published write cursor and byte')
 })
 
 test('bounds a parked input producer and snapshots bytes before waiting for ring capacity', async t => {
@@ -116,11 +129,17 @@ test('waits for a pending writer even when the currently published bytes have dr
 })
 
 test('rejects an impossible cursor distance in both directions', async t => {
-    const { owner, generation, input, output } = fixture(t)
+    const { owner, generation, input, output, outputBytes } = fixture(t)
     input[1] = CAPACITY + 1
     output[1] = CAPACITY + 1
     await assert.rejects(owner.output(generation), /cursor distance exceeds capacity/)
     await assert.rejects(owner.input(generation, Uint8Array.of(1)), /cursor distance exceeds capacity/)
+    Atomics.store(input, 1, 0)
+    assert.equal(await owner.input(generation, Uint8Array.of(1)), 'stored', 'restored input cursor admits a slab')
+    writeOutput(output, outputBytes, 0, Uint8Array.of(9))
+    const credit = await owner.output(generation)
+    assert.deepEqual(credit, { generation, sequence: 1, size: 1 }, 'restored output cursor admits a credit')
+    assert.equal(owner.consumeOutput(credit, data => assert.deepEqual([...data], [9])), true)
 })
 
 test('holds one output slab and releases only its exact credit through uint32 wrap', async t => {
@@ -143,13 +162,18 @@ test('holds one output slab and releases only its exact credit through uint32 wr
     assert.equal(Atomics.load(output, 0), -2)
     assert.throws(() => owner.consumeOutput(first, () => { throw new Error('sink refused') }), /sink refused/)
     assert.equal(Atomics.load(output, 0), -2)
-    const wake = t.mock.method(Atomics, 'notify')
+    const notifications = []
+    const notify = Atomics.notify
+    t.mock.method(Atomics, 'notify', (marks, index) => {
+        notifications.push([marks.buffer === output.buffer, marks.byteOffset, index, Atomics.load(marks, index)])
+        return notify(marks, index)
+    })
     assert.equal(owner.consumeOutput(first, accepted => {
         assert.deepEqual(accepted, bytes.subarray(0, 65_536))
         assert.equal(owner.consumeOutput(first, () => assert.fail('nested output delivered')), false)
     }), true)
     assert.equal(Atomics.load(output, 0), 65_534)
-    assert.deepEqual(wake.mock.calls.map(call => call.arguments), [[output, 0]])
+    assert.deepEqual(notifications, [[true, OFFSET, 0, 65_534]], 'output notification sees the published read cursor')
     assert.equal(owner.consumeOutput(first, assert.fail), false)
     const tail = await owner.output(generation)
     assert.deepEqual(tail, { generation, sequence: 2, size: 1 })

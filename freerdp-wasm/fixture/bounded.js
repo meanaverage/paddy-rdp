@@ -93,15 +93,35 @@ async function run () {
     }), 'accepting the first output slab')
     check(await waiting.value === 'ok' && produce(memory, outputAddress, pattern), 'acceptance wakes and releases synthetic output capacity')
     const oldCredit = await sessions.output(generation)
-    const syntheticAtClose = Array.from(output)
+    check(oldCredit?.generation === generation && oldCredit.sequence === 2 && oldCredit.size === SLAB_BYTES,
+        'second output credit is outstanding before detach')
+    check(Atomics.load(output, 0) === held + accepted, 'outstanding credit leaves the read cursor unchanged')
 
+    // The release reader retries its futex wait. Register a control on the exact drained cursor so
+    // success requires a detach notification even if the native reader exits on its own retry.
+    const inputWait = Atomics.waitAsync(input, 1, releaseRead[1])
+    check(inputWait.async, 'detach control is parked on the drained input write cursor')
+    const notify = Atomics.notify
+    let inputWoken = 0
+    Atomics.notify = (marks, index, count) => {
+        const woken = notify(marks, index, count)
+        if (marks.buffer === input.buffer && marks.byteOffset === input.byteOffset && index === 1) {
+            inputWoken += woken
+        }
+        return woken
+    }
     const closingAt = performance.now()
-    check(sessions.detach(generation), 'current generation detaches')
+    try {
+        check(sessions.detach(generation), 'current generation detaches')
+    } finally {
+        Atomics.notify = notify
+    }
     const detachedInput = Array.from(input)
     const detachedOutput = Array.from(output)
+    check(inputWoken > 0, 'detach did not wake the drained input write cursor')
+    check(await inputWait.value === 'ok', 'detach did not release the parked input control')
     const settled = await exit.promise
     const detachMilliseconds = Math.round(performance.now() - closingAt)
-    check(output[1] === syntheticAtClose[1], 'native shutdown did not add bytes to synthetic output')
 
     // Reuse the owner with two fresh fixture rings and a different payload. The old receipt cannot reach the consumer.
     const nextAddress = RING_BYTES + 12
@@ -126,6 +146,9 @@ async function run () {
         blockedCredit: true,
         detachedInput,
         detachedOutput,
+        inputWoken,
+        settledInput: Array.from(input),
+        settledOutput: Array.from(output),
         detachMilliseconds,
         exit: settled,
         successor,

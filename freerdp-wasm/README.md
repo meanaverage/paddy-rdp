@@ -93,7 +93,10 @@ bytes as the reader returns capacity, and closes both rings while the reader
 waits for another command. It never submits a start command, credentials or a
 destination. Success means the release consumes all 1,048,581 bytes, emits no
 output, cooperatively exits and requests termination of the 16 pool workers.
-The fixture also terminates its outer worker.
+The fixture parks a control on the drained input write cursor and requires the
+detach notification to wake it. The release reader's exit is checked separately
+because its futex wait retries. Both rings must retain their detached cursors
+and close flags through exit. The fixture then terminates its outer worker.
 
 A synthetic producer exercises output credit separately. It fills the real
 output ring across cursor wrap, stalls until its first 64 KiB slab is accepted

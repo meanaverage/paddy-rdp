@@ -64,8 +64,9 @@ try {
     console.log(JSON.stringify(result, null, 2))
     equal(result.error, undefined)
     if (bounded) {
-        const { detachMilliseconds, ...observed } = result
+        const { detachMilliseconds, inputWoken, ...observed } = result
         ok(Number.isSafeInteger(detachMilliseconds) && detachMilliseconds >= 0, 'expected measured cooperative teardown latency')
+        ok(Number.isSafeInteger(inputWoken) && inputWoken > 0, 'detach must wake a parked input waiter')
         deepStrictEqual(observed, {
             isolated: true,
             secure: true,
@@ -78,6 +79,8 @@ try {
             blockedCredit: true,
             detachedInput: [1_048_581, 1_048_581, 1],
             detachedOutput: [65_528, 1_114_104, 1],
+            settledInput: [1_048_581, 1_048_581, 1],
+            settledOutput: [65_528, 1_114_104, 1],
             exit: { type: 'exit', code: 2, created: 16, active: 0 },
             successor: [0x53, 0x54],
         })
