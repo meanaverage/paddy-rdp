@@ -1,7 +1,9 @@
 // Shared page-level checks for the bundled Tauri Remote Desktop plugin. No remote credentials or user files.
 import rdpFileChecks from './rdp-file-checks.mjs'
+import rdpClipboardCheck from './rdp-clipboard-checks.mjs'
 export default [
     ...rdpFileChecks,
+    rdpClipboardCheck,
     ['RDP: bundled profiles, settings, and isolated IronRDP instances load', `
         const rd = await until(() => window.__remoteDesktop)
         const provider = window.tabby.get(core.ProfileProvider).find(p => p.id === 'rdp')

@@ -1,62 +1,66 @@
-# vendor/ is IronRDP 9b151c4c2e47c6014e1e8e55909d4180aa8bdb99 with the patches below, built by scripts/build-ironrdp.sh with
-# rustc 1.94.1 (e408947bf 2026-03-25), wasm-pack 0.15.0 (wasm-bindgen 0.2.126, binaryen version_117) and
-# Node.js v26.8.2, on aarch64-apple-darwin. Check from the repository's root: sha256sum -c vendor/SHA256SUMS
+# vendor/ is IronRDP 475e5d534f0afa080e51b940caf3d7c1f9d6ec6c with the patches below, built by scripts/build-ironrdp.sh with
+# rustc 1.94.1 (e408947bf 2026-03-25), wasm-pack 0.15.0 (wasm-bindgen 0.2.129, binaryen version_117) and
+# Node.js v22.23.5, on aarch64-apple-darwin. Check from the repository's root: sha256sum -c vendor/SHA256SUMS
 # (or shasum -a 256 -c vendor/SHA256SUMS).
-965bc4a29f18bd6d766fe397c96dbe1483b23607ae8dd5a7458149d3625c2023  ironrdp/BASE_COMMIT
-315f1de9185945c1bf248706353758ef0af9f94a2bcd01d9709454f5da752dca  ironrdp/patches/0001-fix-dvc-drop-data-for-a-channel-that-is-not-open-ins.patch
-637157633fc962bdd4f300477134d42106dc606aaad933f74d70f9f2fc90cecd  ironrdp/patches/0002-fix-web-fit-the-canvas-to-the-host-element-not-the-w.patch
-81b3ea3fd8d339cf982f1dfb10fa765aae0beec9aa1333b2c918c3f57a89eccb  ironrdp/patches/0003-fix-web-dispatch-the-ready-event-after-clipboard-ini.patch
-30c1202263bd6654b2617e787ca3385f15361eb26d809ebc9ad9aef52c7b98cf  ironrdp/patches/0004-fix-rdpsnd-echo-the-Training-PDU-s-wPackSize-in-the-.patch
-f6193b9fcc3d9be6442f7ad906a1a586c842459952ed201dabee0364e6437ae0  ironrdp/patches/0005-feat-web-graphics-pipeline-EGFX-per-connection-and-f.patch
-4b8d33f188be91d478886fd2f1ee58c8ae86ac7594ca682b7b3f54de2fe57839  ironrdp/patches/0006-feat-web-audio-playback-RDPSND-through-an-audioPlayb.patch
-ebe7d796727f9855c32ba1b8d5b5d2429483be54cb6654a130bfb9c57bbab2c1  ironrdp/patches/0007-feat-web-microphone-redirection-AUDIO_INPUT-through-.patch
-8859fbb775635beaef4d558fe8512ad47dac4b9610b31e44fa99987d8d4cbe76  ironrdp/patches/0008-feat-web-H.264-in-the-graphics-pipeline-decoded-by-W.patch
-f597cc1fa3e8c4fce560b55024f6e4f3ea58d469c4f775da7abd0e6555a7c2ef  ironrdp/patches/0009-feat-web-let-the-host-hand-init-the-WebAssembly-modu.patch
-c7f82ac4b382e478a135734e7864ba83bcb2ba715b27cf40b17ad90342a936f3  ironrdp/patches/0010-fix-graphics-read-Progressive-SRL-code-words-as-valu.patch
-92237eed373c3b597fea0dd6e5548052ac13ad34f6b3276d0ce53dd667a1c0d7  ironrdp/patches/0011-feat-web-let-the-host-send-key-events-to-a-session.patch
-4c843f724d8f348297b5d17174c0c2d1dbc611a57f7eb2bb5cba633ebf8c5ba3  ironrdp/patches/0012-fix-web-keep-clipboard-monitoring-and-focus-writes-p.patch
-48e697ea31969259faebc743026f91995b33af1e9cbc6af6970861c7c59c671c  ironrdp/patches/0013-fix-web-sync-the-clipboard-automatically-for-the-foc.patch
-a9029bbb677deb208eda1202daec144b6a9e033fc987480eab4bf8b8e0ac70d6  ironrdp/patches/0014-fix-web-read-H.264-pictures-correctly-where-WebKit-i.patch
-459b08a00dc1e0341e1e80c0dab9b724b952b886964042ebe6ed9d80be5880c4  ironrdp/patches/0015-feat-web-drive-redirection-through-a-JavaScript-file.patch
-d67aa6029edb142daa1e5069fa79ab1917687474a89a61bd221081f204ba8e12  ironrdp/patches/0016-fix-svc-send-chunked-messages-without-CHANNEL_FLAG_S.patch
-35a592496b2c735d78450cf417e16a260143af2490817e57cd6a13b5f5b340c4  ironrdp/patches/0017-perf-web-read-H.264-regions-that-are-far-apart-one-b.patch
-1715a443e12656a5f6ba7646bfecb7e9c4125649c0769822e744b108e68bfb1f  ironrdp/patches/0018-fix-svc-bound-the-reassembly-of-chunked-static-chann.patch
-5928118be28c813dd3a937d809351dde34cbf8b9f1687c224205319744588a89  ironrdp/patches/0019-fix-dvc-bound-the-reassembly-of-fragmented-dynamic-c.patch
-1911fc562afef57b93d19116acfb85ac98784f2b01fb98c6f8f69d637ab1c3ae  ironrdp/patches/0020-fix-web-bound-the-drive-requests-waiting-for-the-fil.patch
-2c861bec8e42f7cc6d5bfafa24aac3b00a68e9c2e37b98e08c79f8ea77ef0544  ironrdp/patches/0025-fix-connector-require-nonce-bound-CredSSP-version-5-.patch
-097ea5fb18d690c0792a63722efdbcff6c3ee1aae4dc6f6d779dabe690284156  ironrdp/patches/0027-fix-cliprdr-cap-the-formats-and-format-names-a-Forma.patch
-35f11dcfb3d3b09359efd08050452cbc0448f2381332fbc16870177e6d7d5d80  ironrdp/patches/0028-fix-web-go-through-a-remote-format-list-once-fetchin.patch
-5d258f721c90dd8a327a4ddbefb1c4ca674102b76c3e27f0b60cc94a943359d6  ironrdp/patches/0031-fix-graphics-egfx-cap-RDP6-planar-images-at-8192-pix.patch
-99bbd5a95db8f511c638873d1beada8863776c3dbe55ea6ca0e6ce410e533ea3  ironrdp/patches/0032-fix-pdu-graphics-decode-ClearCodec-bands-one-V-bar-a.patch
-08a31eb5a9e4f205a9d49ef63e78b9d50bf950e0c4037e747816316666933ad4  ironrdp/patches/0033-fix-graphics-refuse-pointers-larger-than-384x384.patch
-1c685f7d29696f7f52ffd9314394ab4a31a6f5ce19f6b5c41b0aa65e2bc49b95  ironrdp/patches/0034-fix-session-keep-pointers-only-in-the-32-pointer-cac.patch
-71ce56fe6a22512791ed3643da9afbf31f5ed0fcb4010c2a803463f2e5577aea  ironrdp/patches/0035-fix-graphics-cap-the-memory-the-Progressive-decoder-.patch
-e9f46da71a587208e23483441161a4c22352cfa380b22715b37fd189595da62c  ironrdp/patches/0036-fix-graphics-limit-the-tiles-one-Progressive-bitmap-.patch
-7c405811f17eae21f0ce7124a02bb090a3c8a8fcc8f46a40b0b626fd51e91710  ironrdp/patches/0037-fix-pdu-graphics-read-Progressive-bitmap-streams-one.patch
-868eb376e5b48659f174c48d39ec28ff04db26373280d5b56135591aa4d30c8c  ironrdp/patches/0038-fix-graphics-egfx-allocate-the-ClearCodec-image-fall.patch
-8f83041ed062bdf91e6e1c07ba51413c1ac4ed99d8ed7e5928b6c6a9c2ecbc65  ironrdp/patches/0039-fix-pdu-graphics-decode-ClearCodec-residual-subcodec.patch
-a856b1f8cd209f2b9b65f2af23cc26da1d0865198c747c4a947bfd84de013987  ironrdp/patches/0040-fix-graphics-decode-ClearCodec-NSCodec-regions-strai.patch
-c6dbaa82813c7ba99eabaeacdb221a175971b0afd65f75e5ba07795cac9d8412  ironrdp/patches/0041-fix-graphics-bound-how-much-ClearCodec-subcodec-regi.patch
-a285a1ba35dd4d009f7d4f017699ecfe5a73f5259d83c6304e0d8c6f853f02c8  ironrdp/patches/0042-fix-egfx-track-only-the-surfaces-the-compositor-can-.patch
-e9cfa61b65dac322e9c0fe62c1731bd282db2d67f2637458209bc828ecc48952  ironrdp/patches/0043-fix-egfx-bound-the-region-rectangles-of-an-H.264-fra.patch
-fcd90483a5b1453e763af51675994f55a6c13abf456670d0cc430ab209cbe71b  ironrdp/patches/0044-fix-egfx-bound-what-waits-for-the-external-H.264-dec.patch
-65fc06e6dd8e151d6c3a6c8db61de667b304a59709c1ac0c83b07f014f4764a2  ironrdp/patches/0045-fix-egfx-process-the-PDUs-of-a-message-as-they-are-d.patch
-2216173c2a4931253be343afc787437c4cf8e2a268bb4adad82d4a8d3e745b1f  ironrdp/patches/0046-fix-egfx-bound-the-frames-one-message-carries.patch
-f8450921517717d4845160bcad8279678ffbd8dac86c3fa8c9e86626b65175a9  ironrdp/patches/0047-fix-web-bound-the-H.264-the-decoders-hold.patch
-d84a7753a9ef6604534395e2e5169625b4d4f8105c1e506034e90b22c2ade061  ironrdp/patches/0048-fix-web-close-the-H.264-decoders-of-surfaces-that-ar.patch
-c1cbc903a6f4e5b2261fbfc6d5ef6b5381d441e9360d0358d3151415788432c3  ironrdp/patches/0049-fix-web-bound-the-pictures-the-H.264-decoders-read-b.patch
-7cea73065dd42673be02fbea71d86765bd50c5683929b360a6e5b74c1b9f3a91  ironrdp/patches/0050-fix-web-find-the-bounding-box-of-H.264-regions-witho.patch
-2be2e12e2846e15ecb6d319a70346c601fed1e2739122d4a5fd95f438fe9cf1f  ironrdp/patches/0051-fix-web-bound-how-fast-the-H.264-decoders-open.patch
-26c833bd77c828f6068be971d217ed79a1a8ffa51093fd4677a51f12f1a5c0e6  ironrdp/patches/0052-fix-graphics-tighten-history-and-fallible-grid-pointer.patch
-b51d75e037581e272cdeb81d16dd02c87b696b9598ec003acb0810878871ec10  ironrdp/patches/0053-fix-egfx-bound-callback-pixels-readback-count-and-retirement.patch
-f32621b910292284f25a1ac7ca38a01d1561f0c1f0c6e29f71b936140a6e31ed  ironrdp/patches/0054-fix-web-configure-decoder-cap-and-defer-until-keyframe.patch
-1d035a5fd7e9168bd6fcafbce88cada31c1998a1cc9632bf9cb506c7cf04d7fb  ironrdp/patches/0055-fix-connector-answer-Auto-Detect-Requests-that-come-.patch
-5f02fe4afbc2ee3e4c260b9859f6911e3877f8ffa64030f893aba890b637fd6b  ironrdp/patches/0056-fix-pdu-keep-license-keying-material-and-licenses-ou.patch
-bcfcd0e1e098093f66ea031a414224945cd694572e74e46e76bd9158cf59da1d  ironrdp/patches/0057-feat-web-let-the-host-take-the-log-lines-init-logLev.patch
-28dd99ca44910c69bf11948ab73ad104ba93a53dc13d7ae810c5d810e9f7b056  ironrdp/patches/0058-fix-egfx-keep-the-bitmap-cache-across-ResetGraphics.patch
-839844c1cc3278008eba78cd27e6aa8a1f40d2640aafba769ab5523d01bceee5  ironrdp/patches/0059-fix-graphics-keep-Progressive-tile-state-per-surface.patch
-08ccf512db2cfe21b16f958eda6fa4b23e052a0c0e91829a4fc2657f8bd8dd4d  vendor/IRONRDP-LICENSE
-90f89313371ef5406ead0ffd563a3e2808eb89ea9c1c66d177c1e418b383746a  vendor/iron-remote-desktop-rdp.js
-5a6363b9140a5a2abf0218aa39edb38f10445e8d7e9c5a798c321772e1f07c11  vendor/iron-remote-desktop.js
-9cbfbd8638e1f893d5f11424906fe773b1d21395b8403c6274dd5e11eaf1565c  vendor/ironrdp_web_bg.wasm
-b17f5affa1c83eb5af483d7dc69709067880b1e04d2cb59b1113ce2f06b086d2  vendor/ironrdp-factory.js
+2c6f4d1a3b1b419d98a0141bd28d8faebb2c5c028f30ebd3c374a43a4cef9844  ironrdp/BASE_COMMIT
+b311e3d6da203bcb4c2979b577a5e87ec37fcb7a399da7c7225265d07b0e350b  ironrdp/patches/0002-fix-web-fit-the-canvas-to-the-host-element-not-the-w.patch
+54b6a99aa3c21f6907293cc44c5c5099e64f1bccd9557b6e8d781977e2815a84  ironrdp/patches/0005-feat-web-graphics-pipeline-EGFX-per-connection-and-f.patch
+6bfc4a6314f0817bd74f59b98f7412acbbe2137c76c51cd776ae7f34c07c996a  ironrdp/patches/0007-feat-web-microphone-redirection-AUDIO_INPUT-through-.patch
+90c316a54ea5ef11ab40caeac3355907d77a382cfb63f5179f50197587a41e8e  ironrdp/patches/0008-feat-web-H.264-in-the-graphics-pipeline-decoded-by-W.patch
+7f7ea85ea3b13063924dda2dad35c82a9fb53a8bf50e848fe81906923ff35db5  ironrdp/patches/0009-feat-web-let-the-host-hand-init-the-WebAssembly-modu.patch
+7b733b50b08eb00d34cec247383ef854e39dd8cb2e0121f264a2c52979a1b975  ironrdp/patches/0011-feat-web-let-the-host-send-key-events-to-a-session.patch
+9af77e7082e6657c43a4055b707e4cfb6500feca1140c9e0ff67ab743d5ea8fc  ironrdp/patches/0013-fix-web-sync-the-clipboard-automatically-for-the-foc.patch
+867935a42e27c657ea32a487abea8688956e041f6da6c3db80f2820078df4f0b  ironrdp/patches/0014-fix-web-read-H.264-pictures-correctly-where-WebKit-i.patch
+4a85b8cdc3caac9dc010558328ec15c244b770a831a1b4bb96ccfae4cb89c98a  ironrdp/patches/0015-feat-web-drive-redirection-through-a-JavaScript-file.patch
+d1e4a5741d01c6632a59a4c983d77e99de666935f9f92ead7fe2e67f6b7f9ba6  ironrdp/patches/0017-perf-web-read-H.264-regions-that-are-far-apart-one-b.patch
+5a555c2a69275d50a14468a3ff912cef82e758f5dc2dee30dc346975d703ff13  ironrdp/patches/0018-fix-svc-bound-the-reassembly-of-chunked-static-chann.patch
+655e947143a3445de95ddc094f2bf3492e66a36af8aa191b3673c460538618ea  ironrdp/patches/0019-fix-dvc-bound-the-reassembly-of-fragmented-dynamic-c.patch
+9946cb46c6e8bcb69130006cc8bab80ff55d79439f7f072e0206de9230a9d9f4  ironrdp/patches/0020-fix-web-bound-the-drive-requests-waiting-for-the-fil.patch
+e5fcfba9a8bface2f58309c45576c4109d57452b2bdf7d2dcdefb48f125b2212  ironrdp/patches/0025-fix-connector-require-nonce-bound-CredSSP-version-5-.patch
+794f7a4ec035ec14b3807fc67b3cf7c35cf01304ad3f4daa7dbb5f4fd13bc118  ironrdp/patches/0027-fix-cliprdr-cap-the-formats-and-format-names-a-Forma.patch
+101d54682dd7d7328af5dcfebd1b2df3c2724c559ed2a3a925a996a7ab6a8d5b  ironrdp/patches/0031-fix-graphics-egfx-cap-RDP6-planar-images-at-8192-pix.patch
+75acf2f7ab5a402158f67d0f7b3463f3f61122ff7fe9e5f271591da9200dcdb1  ironrdp/patches/0032-fix-pdu-graphics-decode-ClearCodec-bands-one-V-bar-a.patch
+8f9e952205d17fb8154f46a7024c2001ed4c1969a2692e3d5e6098a88acae56f  ironrdp/patches/0033-fix-graphics-refuse-pointers-larger-than-384x384.patch
+1f8d74aea674abd86878247c61bc15489de2cab3ab78a727e7cba08224e87259  ironrdp/patches/0034-fix-session-keep-pointers-only-in-the-32-pointer-cac.patch
+da3997a47b6b043045ab5b08863468769317d4315782a23c30ceffca48eb3217  ironrdp/patches/0035-fix-graphics-cap-the-memory-the-Progressive-decoder-.patch
+5c2dbf9bc72ea50a9543c0c2fb3cdcc156a0fb582aa236edadccbc2cf922a604  ironrdp/patches/0036-fix-graphics-limit-the-tiles-one-Progressive-bitmap-.patch
+aaac0f852c60561155a7df77a01aba3797a6cf0b95cde2e75a1da6d8ac1b41e1  ironrdp/patches/0037-fix-pdu-graphics-read-Progressive-bitmap-streams-one.patch
+527dcabd7d4372763f2d88a47be865df0222cfdd43640e6245fcf5a1334582ad  ironrdp/patches/0038-fix-graphics-egfx-allocate-the-ClearCodec-image-fall.patch
+c2e1f262bb4741bb815b5a3fbb16028752df6f3235061ecd403b73d2f7ae21e6  ironrdp/patches/0039-fix-pdu-graphics-decode-ClearCodec-residual-subcodec.patch
+7b1e587be7e56355a5ca87855c36724a8ede0946b50b4007ac186206d0586503  ironrdp/patches/0040-fix-graphics-decode-ClearCodec-NSCodec-regions-strai.patch
+fa2164ee416b596e1214b0fc91b7da9edc9e62742a56c61ba9d52c6fb8f5bc10  ironrdp/patches/0041-fix-graphics-bound-how-much-ClearCodec-subcodec-regi.patch
+db9b1a9d2fbb8a17b7f43a397e4f89136edd5fe2708d4719804a8a289e7d768c  ironrdp/patches/0042-fix-egfx-track-only-the-surfaces-the-compositor-can-.patch
+53e99090119cb915201eb998ffabb3bc7ef5dce96dc8820a8a24c4334192af8a  ironrdp/patches/0043-fix-egfx-bound-the-region-rectangles-of-an-H.264-fra.patch
+ea7212cca41fff8604ed92cc3102a7c575207fa1a2df97fa2c5b3d0bc7144417  ironrdp/patches/0044-fix-egfx-bound-what-waits-for-the-external-H.264-dec.patch
+0cbd0df1613af5f735e3a3fd1a959b8cbd37c7d15c6978bdf8d4e81c670ff367  ironrdp/patches/0045-fix-egfx-process-the-PDUs-of-a-message-as-they-are-d.patch
+c88c1508d0e916eae20c4492760a590c1648f540101ff7bdfd58b83368d2b89b  ironrdp/patches/0046-fix-egfx-bound-the-frames-one-message-carries.patch
+a6a92af5dd60d95c854c0c2d9867614f58a10e6300e3e67a6f8a062d823f59a9  ironrdp/patches/0047-fix-web-bound-the-H.264-the-decoders-hold.patch
+79a5913936bc0f0419559fbfd7775942eb670ffd08ae0e50b60275bbfcd56979  ironrdp/patches/0048-fix-web-close-the-H.264-decoders-of-surfaces-that-ar.patch
+5b55119ce468f898d40dbed7c66f02db0b2170bbd2486d767325e07df18ad8c3  ironrdp/patches/0049-fix-web-bound-the-pictures-the-H.264-decoders-read-b.patch
+363ac5f767303b4bb42f271aa9e1bbacf06ab438523e380f2c2fd9c12b549395  ironrdp/patches/0050-fix-web-find-the-bounding-box-of-H.264-regions-witho.patch
+e444e9bc65a152e3d5d0ac949983179097050200f3f0cb08934e35eab11dedfc  ironrdp/patches/0051-fix-web-bound-how-fast-the-H.264-decoders-open.patch
+fe8eb4ff1f5e3e17add9a3b22bdcc28cd335b82470fd1ce71385c8e7cba5c22f  ironrdp/patches/0052-fix-graphics-tighten-history-and-fallible-grid-pointer.patch
+0e9e11c0184098e974bb9ed3027d8d0835f32bb2f818019cd69ba40b3cc95693  ironrdp/patches/0053-fix-egfx-bound-callback-pixels-readback-count-and-retirement.patch
+eb751e067c8e6a85ead77ba56f3dc465a776a11101f4c3cdaa438ce26174c73e  ironrdp/patches/0054-fix-web-configure-decoder-cap-and-defer-until-keyframe.patch
+a2b15c2f314bdb8ee66fca59ee2467c0f832e0fe5c99c20b37e584428a874981  ironrdp/patches/0057-feat-web-let-the-host-take-the-log-lines-init-logLev.patch
+f2c2f9cfa68a363f39367165c3a5aff170f72d0e4f0bd8a8840378119d1b960e  ironrdp/patches/0069-feat-web-let-the-host-pause-the-clipboard-both-ways.patch
+8790126703b85dfb0c75145a2aca7cc06596859b4825cdca404e3ab20489ac9f  ironrdp/patches/0070-fix-web-recheck-clipboard-pause-after-asynchronous-reads.patch
+3056aa8931334ccf9d6db37ff7dc270e56b5a12d73a1d1413ee91e6d71a7206b  ironrdp/patches/0072-build-web-component-without-npm-declaration-rollup.patch
+e042336d0280c73e4e6b1f221c9f39d3b1d5595f3c14d6ceaf756db149a2fdd1  ironrdp/patches/0074-fix-dvc-bound-active-client-channels.patch
+38d54f82fed38cc3bb70369e7f8968416945555932dcd8a4e25a8cfc163b4f3a  ironrdp/patches/0075-fix-web-scope-clipboard-permission-changes-to-the-session.patch
+90d23b56e1a639e67aa98faefa139df3a035c18f001de5e8dc6f1db1d27917af  ironrdp/patches/0080-fix-web-coordinate-remote-clipboard-writes-across-panes.patch
+# Paddy applies these patches after the release patch series.
+7ee7b95291238597bb05c9741080931d878771678879519b632e362f578c01c0  ironrdp/native-clipboard.patch
+c72f9e077e7ae19ed4bbcfc227d67a757465a6ce3b2287d5a89e55ad6e431f6a  ironrdp/permission-and-recovery.patch
+38dd856a73856ad34458e1480c652727fb5ede1346edc6ee5a04ab53c291876b  ironrdp/guarded-clipboard.patch
+# Unmodified Tabby RDP v0.7.0 asset SHA-256 values:
+# iron-remote-desktop.js: 2be4c5adc5743a75498980816f9f33d1c1ba6dce4c3f32f157621eeb50620712
+# iron-remote-desktop-rdp.js: 24b91410116d19001b7617335987eb2ba98c69c38f81d409a13b933e8e85396b
+# ironrdp_web_bg.wasm: 404c4a55e2d420a29672d89ff6276429ecb30418b9f1bee335ae0b1c6ceeee0c
+# ironrdp-factory.js: ac4c78ee888d9e868d4492ba8d4c26d8492b8241f331ccf80348f7c35bac5105
+# Assets shipped by Paddy:
+e34909865f8cf7f11268c65a18b47dde30067a1afb73560798e1371f30a5fe76  vendor/IRONRDP-LICENSE
+5f6ddd7f2e485e4913262d4772eaab485450228e845a4ad0b1d0d4439e215acc  vendor/iron-remote-desktop-rdp.js
+bef4b08d1c77e0d5cccdcf86096c099a7a5805ed21bea53774e3236274252721  vendor/iron-remote-desktop.js
+bbddb893fb707a743825717a5d458b2a3f60fe060b8163207ccb3ac5372f68b3  vendor/ironrdp_web_bg.wasm
+7e8c0132caab2243cd87754bb526a37110cd86e171d274f3bb077d3ddda7d51a  vendor/ironrdp-factory.js

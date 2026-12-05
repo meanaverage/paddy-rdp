@@ -1,10 +1,41 @@
 # Bundled Remote Desktop
 
-This is the Tauri adaptation of [tabby-rdp](https://github.com/meanaverage/tabby-rdp), based on version **0.6.0**, source commit `9e9d56a` (tag `v0.6.0`; before it, 0.5.6 at `f27955e`). The original MIT license and IronRDP vendor licenses are included. The vendor JavaScript and WASM are unchanged from that release: IronRDP with its patches through 59, among them Windows Server hosts with RDS licensing answered as mstsc does (#106) and the bitmap cache and Progressive tiles kept across a resize (#115).
+This is the Tauri adaptation of [tabby-rdp](https://github.com/meanaverage/tabby-rdp). Paddy's plugin and profile integration are based on Tabby RDP **0.6.0** (commit `9e9d56a`).
 
 The connection, shared-drive, process, and clipboard bridges started from the Tauri implementation in `meanaverage/tabbz` at `fa3ae85`. They have been adapted to this host and the current plugin's APIs. Native transport lives in `src-tauri/rdp-native/`; the page runs IronRDP and the plugin interface. No Node or Electron installation is required at runtime.
 
 Create a **Remote desktop (RDP)** profile in Settings → Profiles & connections. It can connect directly, through an SSH profile, or through an RD Gateway. Settings → Remote Desktop contains the plugin's preferences, accounts, shared folders, and help. An SSH terminal also gains the desktop controls.
+
+## IronRDP assets
+
+The pinned source release is [Tabby RDP v0.7.0](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94). It bundles the IronRDP web component 0.12.0 and RDP backend 0.8.0, built from [IronRDP commit `475e5d53`](https://github.com/Devolutions/IronRDP/commit/475e5d534f0afa080e51b940caf3d7c1f9d6ec6c) with the [release patch series](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/ironrdp).
+
+Paddy builds the web component, RDP backend, factory and Wasm with the local patches listed in [the checksum manifest](vendor/SHA256SUMS). The manifest also records the release asset digests and the exact toolchain. The IronRDP MIT notice is the release asset.
+
+The Web backend's synchronous `Session.offerClipboard(data, isCurrent)` binds local text, HTML and PNG to their session's send authority. Revocation withdraws those formats, and a queued reply that loses authority before WebSocket dispatch becomes an empty CLIPRDR failure response. A new grant requires a fresh eligible read. In trusted Paddy WebKit, the native clipboard can supply rich formats when the permission query is unsupported. Reported denial or a prompt does not authorize a native read.
+
+Incoming clipboard data is independent of local read permission. A remote format announcement retires the prior copy before the new text or image data arrives. Replies and manual recovery actions belong to their original offer. Paddy's private `navigator.clipboard.writeIfCurrent(content, isCurrent)` preloader method checks the copy attempt after queueing and serialization, immediately before the host write dispatch. When an incoming copy is pending, use **Copy from remote desktop** in the pane menu or clipboard notice. A trusted native write requires the guarded bridge.
+
+### Rebuild the IronRDP assets
+
+From the component root, use Node.js 22.23.5 on Apple Silicon and the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
+
+```sh
+paddy_rdp="$(pwd)"
+rdp_build=$(mktemp -d)
+git clone https://github.com/meanaverage/tabby-rdp.git "$rdp_build/tabby-rdp"
+cd "$rdp_build/tabby-rdp"
+git checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
+cp "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch" ironrdp/patches/0100-paddy-native-clipboard.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch" ironrdp/patches/0101-paddy-permission-and-recovery.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/guarded-clipboard.patch" ironrdp/patches/0102-paddy-guarded-clipboard.patch
+sh scripts/build-ironrdp.sh
+for file in iron-remote-desktop.js iron-remote-desktop-rdp.js ironrdp-factory.js ironrdp_web_bg.wasm; do
+    cmp "vendor/$file" "$paddy_rdp/rdp-plugin/vendor/$file" || exit
+done
+```
+
+Run `node scripts/check-rdp-assets.mjs` and `node --test scripts/ironrdp.test.mjs` from the component root. The patched web component's `npm test` covers permission changes and clipboard lifecycle. The patched `ironrdp-web` crate's Wasm tests exercise format requests and the writer boundary.
 
 ## Host-specific changes
 

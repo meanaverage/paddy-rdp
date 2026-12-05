@@ -4,7 +4,7 @@ import {
     TabContextMenuItemProvider,
 } from 'tabby-core'
 import { BaseTerminalTabComponent, TerminalDecorator } from 'tabby-terminal'
-import { CLIPBOARD_LABELS, ClipboardMode, narrowest } from './clipboard'
+import { CLIPBOARD_LABELS, ClipboardMode, COPY_FROM_REMOTE, narrowest } from './clipboard'
 import { DesktopSettings, RemoteDesktopService } from './desktop.service'
 import { entryText, isDesktopEntry } from './desktops'
 import { HOTKEYS, RemoteDesktopHelp, TOGGLE_HOTKEY } from './help'
@@ -157,6 +157,7 @@ export function desktopActions (desktop: RemoteDesktopService, keyboard: Desktop
     }
     const viewOnly = desktop.isViewOnly(pane)
     const microphoneStopped = desktop.microphoneStoppedFor(pane)
+    const copy = desktop.pendingClipboardCopy(pane)
     return [
         {
             label: 'Send keys',
@@ -177,6 +178,7 @@ export function desktopActions (desktop: RemoteDesktopService, keyboard: Desktop
             checked: !microphoneStopped,
             click: () => microphoneStopped ? desktop.resumeMicrophone(pane) : desktop.stopMicrophone(pane),
         }] : [],
+        ...copy ? [{ label: COPY_FROM_REMOTE, click: copy }] : [],
         { label: 'Save a screenshot (to Downloads and the clipboard)', click: () => desktop.saveScreenshot(pane) },
     ]
 }
