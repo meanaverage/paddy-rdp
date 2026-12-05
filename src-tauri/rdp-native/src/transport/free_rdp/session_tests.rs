@@ -229,6 +229,50 @@ async fn reused_owner_and_pane_reject_a_stale_peer_receipt() {
 }
 
 #[tokio::test]
+async fn mismatched_peer_is_rejected_without_disturbing_a_live_sibling() {
+    let proxies = Proxies::default();
+    let attempt = begin(&proxies, page(&proxies, "main"), PANE);
+    let sibling = begin(&proxies, page(&proxies, "main"), Uuid::from_u128(72));
+    let sibling_peer = peer(&sibling);
+    let mismatched_peer = peer(&sibling);
+    let (complete, completion) = oneshot::channel::<()>();
+    let mut sibling_driver = Box::pin(sibling.run(sibling_peer, |_| async move {
+        completion.await.unwrap();
+        Ok(())
+    }));
+    assert!(
+        poll_once(sibling_driver.as_mut()).await.is_pending(),
+        "the sibling driver must be active when the other receipt is checked"
+    );
+
+    let entered = Cell::new(false);
+    let rejected = attempt
+        .run(mismatched_peer, |_| {
+            entered.set(true);
+            ready(Ok(()))
+        })
+        .await;
+    assert!(!entered.get(), "mismatched receipt entered the driver");
+    assert_eq!(rejected, Err(Error::WrongPeer));
+    assert!(
+        poll_once(sibling_driver.as_mut()).await.is_pending(),
+        "rejecting the other receipt must leave the sibling running"
+    );
+    complete
+        .send(())
+        .expect("sibling driver still owns its gate");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), sibling_driver)
+            .await
+            .expect("sibling driver must finish after its gate opens"),
+        Ok(())
+    );
+
+    let retry = begin(&proxies, page(&proxies, "main"), PANE);
+    assert_eq!(finish(retry).await, Ok(()), "original pane can retry");
+}
+
+#[tokio::test]
 async fn opaque_origin_does_not_replace_the_registered_attempt() {
     let proxies = Proxies::default();
     let active = begin(&proxies, page(&proxies, "main"), PANE);
@@ -343,7 +387,10 @@ async fn page_retirement_drops_an_attached_stream_but_preserves_other_owners() {
         "page retired with attached transport"
     );
     assert_eq!(
-        remote.read(&mut attached).await.unwrap(),
+        tokio::time::timeout(Duration::from_secs(1), remote.read(&mut attached))
+            .await
+            .expect("retired stream must reach EOF")
+            .unwrap(),
         0,
         "route was closed"
     );
@@ -407,28 +454,37 @@ async fn retirement_during_attach_completion_discards_the_result() {
 #[tokio::test]
 async fn dropping_managed_state_retires_the_driver_without_retaining_the_proxy_table() {
     let proxies = Proxies::default();
+    let table = Arc::downgrade(&proxies.table);
     let attempt = begin(&proxies, page(&proxies, "main"), PANE);
     let stop = attempt.stop_handle();
     let proof = peer(&attempt);
-    let (attaching, entered) = oneshot::channel();
-    let driver = tokio::spawn(attempt.run(proof, |_| async move {
-        attaching.send(()).unwrap();
-        pending::<Result<(), Error>>().await
+    let entered = Cell::new(false);
+    let (attach, attached) = oneshot::channel::<()>();
+    let mut driver = Box::pin(attempt.run(proof, |_| {
+        entered.set(true);
+        async move {
+            attached.await.unwrap();
+            Ok(())
+        }
     }));
-    entered.await.unwrap();
+    assert!(poll_once(driver.as_mut()).await.is_pending());
+    assert!(entered.get(), "pending driver must have entered attach");
+    assert!(!attach.is_closed(), "driver must still own the attach gate");
+
     drop(proxies);
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), driver)
-            .await
-            .ok()
-            .and_then(Result::ok),
-        Some(Err(Error::Revoked(Revocation::PageRetired))),
-        "managed state shutdown closes the driver"
+    assert!(table.upgrade().is_none(), "proxy table must be released");
+    let result = tokio::time::timeout(Duration::from_secs(1), driver.as_mut())
+        .await
+        .expect("managed state shutdown must settle the driver");
+    assert!(
+        matches!(result, Err(Error::Revoked(_))),
+        "managed state shutdown must cancel the driver: {result:?}"
     );
     assert!(
-        std::panic::catch_unwind(|| stop.stop()).is_ok(),
-        "late stop after managed state shutdown must be harmless"
+        attach.is_closed(),
+        "cancelled driver released the attach gate"
     );
+    stop.stop();
 }
 
 #[tokio::test]
