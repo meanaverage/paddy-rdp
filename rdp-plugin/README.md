@@ -10,7 +10,7 @@ Create a **Remote desktop (RDP)** profile in Settings → Profiles & connections
 
 The pinned source release is [Tabby RDP v0.7.0](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94). It bundles the IronRDP web component 0.12.0 and RDP backend 0.8.0, built from [IronRDP commit `475e5d53`](https://github.com/Devolutions/IronRDP/commit/475e5d534f0afa080e51b940caf3d7c1f9d6ec6c) with the [release patch series](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/ironrdp).
 
-The RDP backend, factory, Wasm and IronRDP MIT notice are the exact release assets. Paddy rebuilds the 0.12.0 web component with [the native clipboard patch](ironrdp/native-clipboard.patch). The element can use text, HTML and PNG with Paddy's clipboard bridge when WebKit lacks the browser's clipboard permission query. The bridge still decides whether each read or write succeeds, and the component still honors a reported clipboard denial.
+The RDP backend, factory, Wasm and IronRDP MIT notice are the exact release assets. Paddy rebuilds the 0.12.0 web component with [the native clipboard patch](ironrdp/native-clipboard.patch). The element can use text, HTML and PNG with Paddy's clipboard bridge when WebKit lacks the browser's clipboard permission query. The bridge decides whether each read or write succeeds. The [permission and recovery patch](ironrdp/permission-and-recovery.patch) checks reported read denial before reading and again before sending. When a remote copy is waiting for a manual write, choose **Copy from remote desktop** in the pane menu or the clipboard notice.
 
 `vendor/SHA256SUMS` records both the release web component digest and the shipped digest. The IronRDP source patch entries identify the external build inputs. Run `node scripts/check-rdp-assets.mjs` and `node --test scripts/ironrdp.test.mjs` from the component repository root to verify the packaged assets and the backend ABI.
 
@@ -32,6 +32,7 @@ for patch in "$rdp_build"/tabby-rdp/ironrdp/patches/*.patch; do
     git -C IronRDP apply --whitespace=nowarn "$patch" || exit
 done
 git -C IronRDP apply "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch"
+git -C IronRDP apply "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch"
 cd IronRDP/web-client/iron-remote-desktop
 npm ci --no-audit --no-fund
 npm run check

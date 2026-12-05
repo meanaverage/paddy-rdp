@@ -51,8 +51,8 @@ e042336d0280c73e4e6b1f221c9f39d3b1d5595f3c14d6ceaf756db149a2fdd1  ironrdp/patche
 90d23b56e1a639e67aa98faefa139df3a035c18f001de5e8dc6f1db1d27917af  ironrdp/patches/0080-fix-web-coordinate-remote-clipboard-writes-across-panes.patch
 e34909865f8cf7f11268c65a18b47dde30067a1afb73560798e1371f30a5fe76  vendor/IRONRDP-LICENSE
 24b91410116d19001b7617335987eb2ba98c69c38f81d409a13b933e8e85396b  vendor/iron-remote-desktop-rdp.js
-# The web component is rebuilt with the Paddy patch in ../ironrdp.
+# The web component is rebuilt with the Paddy patches in ../ironrdp.
 # The unmodified v0.7.0 web component SHA-256 is 2be4c5adc5743a75498980816f9f33d1c1ba6dce4c3f32f157621eeb50620712.
-66604ba906f4e441d0172fc8c5b3efa015a57106a4b597bb10d25ef3892d9b3f  vendor/iron-remote-desktop.js
+398af951c523b0fcd4d56961908d904b8f8d67656a17693013cf10ade7c004f8  vendor/iron-remote-desktop.js
 404c4a55e2d420a29672d89ff6276429ecb30418b9f1bee335ae0b1c6ceeee0c  vendor/ironrdp_web_bg.wasm
 ac4c78ee888d9e868d4492ba8d4c26d8492b8241f331ccf80348f7c35bac5105  vendor/ironrdp-factory.js

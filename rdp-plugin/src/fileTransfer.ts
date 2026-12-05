@@ -406,6 +406,29 @@ export const STYLE = `
     background: rgba(90, 90, 90, 0.45); }
 `
 
+/** Builds a notice whose owner controls its placement and lifetime. */
+export function createDesktopNotice (text: string, actions: { label: string, run: () => void }[]): HTMLElement {
+    const el = document.createElement('div')
+    el.className = 'trd-toast'
+    const label = document.createElement('div')
+    label.className = 'trd-toast-text'
+    label.textContent = text
+    el.append(label, ...actions.map(action => {
+        const button = document.createElement('button')
+        button.className = 'btn btn-primary'
+        button.textContent = action.label
+        button.addEventListener('click', () => action.run())
+        return button
+    }))
+    const close = document.createElement('button')
+    close.className = 'btn btn-link'
+    close.textContent = '×'
+    close.title = 'Dismiss'
+    close.addEventListener('click', () => el.remove())
+    el.append(close)
+    return el
+}
+
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
 /** What a paste of copied folders left out (see entriesFor), for its messages: links, and whether limits cut it. */
@@ -1004,24 +1027,7 @@ export class FileTransfer {
     toast (text: string, actions: { label: string, run: () => void }[] = [], hideAfter = 6000): void {
         clearTimeout(this.toastTimer)
         this.toastEl?.remove()
-        const el = document.createElement('div')
-        el.className = 'trd-toast'
-        const label = document.createElement('div')
-        label.className = 'trd-toast-text'
-        label.textContent = text
-        el.append(label, ...actions.map(action => {
-            const button = document.createElement('button')
-            button.className = 'btn btn-primary'
-            button.textContent = action.label
-            button.addEventListener('click', () => action.run())
-            return button
-        }))
-        const close = document.createElement('button')
-        close.className = 'btn btn-link'
-        close.textContent = '×'
-        close.title = 'Dismiss'
-        close.addEventListener('click', () => el.remove())
-        el.append(close)
+        const el = createDesktopNotice(text, actions)
         this.overlay.appendChild(el)
         this.toastEl = el
         if (hideAfter) {

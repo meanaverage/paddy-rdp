@@ -13,7 +13,7 @@ import { consoleScript, DeskGate, deskKeyDigest, DeskRequest, MACHINE_ID_COMMAND
 import { AudioPlayer } from './audio'
 import { IronRDPLoader } from './ironrdp'
 import { createH264Decoder } from './h264'
-import { CLIPBOARD_LABELS, ClipboardMode, clipboardSetting, ClipboardWays, clipboardWays, narrowest, ownClipboard, setUpClipboard, splitPaste } from './clipboard'
+import { CLIPBOARD_LABELS, ClipboardMode, COPY_FROM_REMOTE, clipboardSetting, ClipboardWays, clipboardWays, narrowest, ownClipboard, setUpClipboard, splitPaste } from './clipboard'
 import { ConnectionStatus, STYLE as STATS_STYLE } from './connectionStatus'
 import { Microphone } from './microphone'
 import { SharedDrives, SharedFolder, sharedFolders } from './drives'
@@ -21,7 +21,7 @@ import { askDesktop, formatAddress } from './desktopForm'
 import { accountKey, accountsOf, ASK_GATEWAY_ACCOUNT, newAccountId, SavedAccount, signInName } from './accounts'
 import { ACCOUNT_REMEMBER_UNAVAILABLE, AccountRevisions } from './accountRevisions'
 import { NewAccountInput, STYLE as ACCOUNT_FORM_STYLE } from './accountForm'
-import { FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
+import { createDesktopNotice, FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
 import { configText, desktopIdOf, DesktopSpec, desktopsFor, DIRECT_KEY, entryText, ExtraDesktopConfig, isDesktopEntry, keyFields, keyParts, keyUser, OWN_DESKTOP, OwnDesktopFound, isLoginOf, sessionKey, signsInAs, specOf, userScope, xrdpUnasked } from './desktops'
 import { RemoteDesktopHelp } from './help'
 import { configNumber, OSD_STYLE, OsdSettings, osdSettings, renderOsd } from './osd'
@@ -106,6 +106,7 @@ const STYLE = `
     pointer-events: none; }
 .trd-overlay.trd-mic-on .trd-mic { display: flex; }
 .trd-overlay.trd-mic-on > .trd-toast { right: 40px; max-width: min(420px, calc(100% - 52px)); }
+.trd-overlay > .trd-clipboard-notice { top: auto; bottom: 12px; }
 .trd-floating-mic-on .trd-overlay.trd-broadcast-on::before { top: 40px; }
 `
 
@@ -412,6 +413,7 @@ export class DesktopSession {
     clipboardCap: ClipboardMode = 'both'
     /** Stops the sending of this computer's clipboard on this connection. */
     stopSending: (() => void) | null = null
+    pendingClipboardCopy?: () => (() => Promise<void>) | undefined
     /** The shared folders as drives on the remote (see drives.ts), when there were any at connect. */
     drives: SharedDrives | null = null
     /** Decodes H.264 for the graphics pipeline (IronRDP's WebCodecsH264Decoder), when this connection uses it. */
@@ -692,6 +694,18 @@ export class DesktopSession {
         this.connectionDisposers.push(f)
     }
 
+    /** Keep a clipboard retry alongside any file-transfer notice. */
+    offerClipboardCopy (message: string, copy: () => Promise<void>): void {
+        this.clearClipboardNotice()
+        const notice = createDesktopNotice(message, [{ label: COPY_FROM_REMOTE, run: copy }])
+        notice.classList.add('trd-clipboard-notice')
+        this.overlay.appendChild(notice)
+    }
+
+    clearClipboardNotice (): void {
+        this.overlay.querySelector('.trd-clipboard-notice')?.remove()
+    }
+
     /** Release browser resources and references to one backend, including when its WASM has trapped. */
     endConnection (keepPicture = true): void {
         const clean = (f: () => void) => {
@@ -724,6 +738,8 @@ export class DesktopSession {
         clean(() => this.host.replaceChildren(...picture ? [picture] : []))
         this.ui = null
         this.stopSending = null
+        this.pendingClipboardCopy = undefined
+        clean(() => this.clearClipboardNotice())
         clean(() => this.audio?.close())
         this.audio = null
         clean(() => this.h264?.close())
@@ -1276,6 +1292,10 @@ export class RemoteDesktopService {
     /** The desktop this pane shows or has open, if any. */
     desktopOf (pane: DesktopPane): DesktopSpec | null {
         return this.sessions.get(pane)?.spec ?? null
+    }
+
+    pendingClipboardCopy (pane: DesktopPane): (() => Promise<void>) | undefined {
+        return this.sessions.get(pane)?.pendingClipboardCopy?.()
     }
 
     /** How far the clipboard of the pane's desktop was narrowed while it was open (DesktopSession.clipboardCap). */
@@ -2740,6 +2760,7 @@ export class RemoteDesktopService {
             session.stopSending?.()
             session.files?.revoke()
         }
+        if (narrowed === 'off') { session.clearClipboardNotice() }
         session.log.push(`clipboard: ${narrowed === 'off' ? 'off' : 'only from the remote desktop'} from now on ` +
             '(in full once it reconnects)')
         return true
@@ -4340,7 +4361,16 @@ export class RemoteDesktopService {
             session.files?.dispose()
             // What it reads for the remote waits for room in the connection (see ServerFlow).
             session.files = new FileTransfer(rdp, session.overlay, m => session.log.push(m), () => this.clipboardWaysOf(session), session.proxy ?? undefined)
-            const clipboard = setUpClipboard(session.ui, session.files.provider, this.settingsFor(session).clipboard, () => this.clipboardWaysOf(session).toRemote)
+            const ui = session.ui
+            const current = () => alive() && session.ui === ui
+            const clipboard = setUpClipboard(ui, session.files.provider, this.settingsFor(session).clipboard,
+                () => this.clipboardWaysOf(session).toRemote, {
+                    receiving: () => current() && this.clipboardWaysOf(session).fromRemote,
+                    offer: (message, copy) => session.offerClipboardCopy(message, copy),
+                    clear: () => { if (current()) { session.clearClipboardNotice() } },
+                    copied: () => this.notifications.notice("Copied to this computer's clipboard."),
+                })
+            session.pendingClipboardCopy = clipboard.pendingCopy
             session.clipboard = clipboard.mode
             session.stopSending = clipboard.stopSending
             session.log.push(`clipboard: ${clipboard.mode === 'both' ? 'both ways'
