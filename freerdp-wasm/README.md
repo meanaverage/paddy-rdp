@@ -126,3 +126,104 @@ portable cursor, generation and credit checks with
 The check covers IPC backpressure and cooperative teardown in the isolated
 macOS WebKit fixture. Live RDP negotiation, native ownership, certificate
 decisions, transport backpressure and memory growth require separate checks.
+
+## Credential-deferred worker fixture v1
+
+The standalone fixture links a separate C entry point against FreeRDP and WinPR
+3.34.1. The build exports the exact Tabby RDP v0.7.0 commit, applies the local
+`credential-deferred-v1/upstream.patch` in the fresh build directory, and
+compiles `credential-deferred-v1/startup.c` with the release's bounded Wasm
+rings. The normal build still uses the release entry point and its IPC 8
+`S` frame. The fixture artifact rejects `S` and requires its own build manifest.
+
+### Offline rebuild and portable check
+
+The following uses the retained checkout, installed emsdk and verified archives.
+Run it from the component checkout with a fresh scratch directory.
+
+```sh
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/paddy-freerdp-deferred.XXXXXX")
+retained=/Users/ah/paddy-evidence/paddy-rdp-0.7.0
+export PADDY_TS_CACHE=/Users/ah/itabby/.git/modules/components/paddy-rdp/.build/tabby
+export PADDY_TABBY_ROOT="$PADDY_TS_CACHE"
+export PADDY_DEFERRED_SOURCE="$retained/tabby-rdp-v0.7.0"
+export PADDY_DEFERRED_EMSDK="$retained/freerdp/toolchain/emsdk"
+export PADDY_DEFERRED_ARCHIVES="$retained/freerdp/archives"
+export PADDY_DEFERRED_ARTIFACTS="$scratch/build/wasm/freerdp"
+node freerdp-wasm/build.mjs "$PADDY_DEFERRED_SOURCE" \
+    "$PADDY_DEFERRED_EMSDK" "$PADDY_DEFERRED_ARCHIVES" \
+    "$scratch/build" --credential-deferred-v1
+node --test freerdp-wasm/credential-deferred-v1/*.test.mjs
+```
+
+The pinned recipe checks the Emscripten version and the three archive hashes
+and verifies the configured FreeRDP and WinPR versions. `BUILD.json` includes
+the release identity, wrapper digest, patch digest, digests of the fixture entry
+point, effective FreeRDP settings source and recipe, and the JavaScript and Wasm SHA-256 hashes. The test launchers
+match the manifest to the local wrapper and fixture sources and verify both
+artifacts before loading them together. The wrapper resolves filesystem aliases
+before protecting the component and its build inputs. The fixture patch edits the
+copied recipe, which patches the settings source after unpacking the verified
+FreeRDP archive. The patches run independently of any enclosing Git checkout.
+
+### Native and worker boundaries
+
+Frames use a one-byte kind, a big-endian u32 payload length and a payload of at
+most 20 bytes. The first frame is `d` with the six-byte binding
+`[version=1, generation:u32be, synthetic-peer:u8]`. The generation is nonzero
+and the peer is 0 or 1. Start carries neither a destination nor credential
+bytes. The binding fixes the peer for the lifetime of one FreeRDP
+`rdpContext` and its transport.
+
+The native worker replies with `w` and the binding when it is waiting. It
+accepts `a` plus the exact binding once and acknowledges with `a` before
+collecting `p`. The credential frame carries the same binding followed by the
+14 ASCII bytes of `paddy-v1-dummy`. Refusal uses `r` and the exact binding.
+After installing the password, `k` returns the binding plus the key bytes
+from FreeRDP's `transport_get_public_key` dispatch. The independent expected
+key for peer 0 is `30 04 02 02 00 a7`. For peer 1 it is `30 04 02 02 00 b9`.
+For example, generation 1 and peer 0 return
+`6b 00 00 00 0c 01 00 00 00 01 00 30 04 02 02 00 a7`.
+
+The launcher runs cases over the real shared rings with the existing slab,
+credit and detach controls. It checks exact ring bytes and the sequence of input
+and output frames. The observer is bound to the attempt's settings object. It
+reads Username, Password and Domain while waiting, after approval, before and
+after installation, and immediately before freeing the context. Shared evidence
+distinguishes absent, empty, exact marker and other values.
+
+The fixture instruments the credential cases in both FreeRDP string dispatches.
+The ordinary and length-aware setters and copy/reset callers reach the copy
+dispatch. The UTF-16 conversion path can reach the owned-string dispatch. The
+observer counts every attempt and retains a sticky unexpected-write flag and
+the first eight records with field, length, requested category, authorization,
+setter result and stored category. A fully validated credential frame opens one
+slot for installing the fixed dummy password. Key dispatch, transport writes
+and socket attempts have separate counters.
+A refusal or bad frame terminates the attempt. EOF before delivery leaves the
+settings untouched. A deadline or Worker error detaches both rings and terminates
+the Worker even if a ring wait is pending. A replacement receives a fresh native
+context and transport. The worker checks for a second command after delivery
+and permits only EOF.
+
+The fixture executable contains only the synthetic entry point. Its transport
+write callback rejects writes and the socket wrapper rejects socket creation.
+The Node launcher reads its verified assets into memory and only adapts the
+browser worker APIs. The guarded launcher serves the same fixture over
+loopback with same-origin isolation. Neither entry point calls
+`freerdp_connect`. The exact internal dispatch used by `nla_client_init` is
+linked and exercised directly. The fixture stops before NLA identity setup,
+CredSSP, real certificate verification or authentication on an approved TLS
+stream. Those are separate qualification steps for the production engine.
+
+### Guarded WebKit check
+
+Run from the host checkout under the same private-copy launcher as the
+existing startup and bounded checks. Use the fixture build only for the new
+mode.
+
+```sh
+node scripts/check-copy.mjs run "$bundle" -- \
+    node "$component/freerdp-wasm/fixture/check.mjs" \
+    "$PADDY_DEFERRED_ARTIFACTS" "$PWD/scripts/check-copy.mjs" --credential-deferred-v1
+```
