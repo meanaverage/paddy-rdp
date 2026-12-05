@@ -4,6 +4,8 @@ Paddy's trusted core component for remote desktops: IronRDP in the webview, nati
 
 Paddy pins this repository as a submodule at `components/paddy-rdp` and includes it by default. This is a source/build boundary; it is not yet a downloadable sandboxed plugin. Installation and updates still come from Paddy. The native transport accepts an explicit `SshHost` interface, so this repository cannot look up Paddy's SSH sessions itself. The host dispatches `rdp_proxy_start` directly after its trusted-webview check. At receipt, `SshHost::capture(owner)` supplies the SSH page for that webview. Its `SshPage::connect` resolves managed streams against that lifetime. The host calls `Proxies::reset(owner)` when the page retires. Reset drops its pending replies and invalidates queued starts, including when another page reuses the label.
 
+The private FreeRDP attempt owner captures a pane's route, certificate name, SSH page and gateway consent owner. A native receipt for the registered isolated origin and exact attempt is required before the driver can run. Stop, replacement and page retirement revoke that attempt and cancel its driver. Production currently dispatches IronRDP. FreeRDP requires a host bridge that attests the isolated view instance, retires it on navigation or close, and binds the RDP certificate decision to the authorized server name and peer. The driver must also scope the gateway stream and socket buffers to the attempt so they close on revocation.
+
 ## Contents
 
 - `rdp-plugin/`: frontend, IronRDP assets, licenses and asset checksums.
