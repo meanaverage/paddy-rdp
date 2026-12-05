@@ -23,7 +23,12 @@ async function checkClipboard() {
     const profiles = window.tabby.get(core.ProfilesService)
     const originalConnect = desktop.connect
     const realDocumentFocus = Object.getOwnPropertyDescriptor(document, 'hasFocus')
-    const writeDescriptor = Object.getOwnPropertyDescriptor(navigator.clipboard, 'write')
+    const writeDescriptor = requireValue(Object.getOwnPropertyDescriptor(navigator.clipboard, 'writeIfCurrent'),
+        'the trusted clipboard bridge is missing writeIfCurrent')
+    const guardWrite = writeDescriptor.value.bind(navigator.clipboard)
+    const setGuardedWrite = value => Object.defineProperty(navigator.clipboard, 'writeIfCurrent', { ...writeDescriptor, value })
+    const restoreGuardedWrite = () => Object.defineProperty(navigator.clipboard, 'writeIfCurrent', writeDescriptor)
+    const refuseWrite = () => setGuardedWrite(async () => { throw new DOMException('fixture write refused', 'NotAllowedError') })
     let pageFocused = false
     const formats = ['image/png', 'text/html', 'text/plain']
     const pngCanvas = document.createElement('canvas')
@@ -82,7 +87,8 @@ async function checkClipboard() {
             async connect() {
                 return {
                     desktopSize: () => ({ width: 640, height: 480 }),
-                    onClipboardPaste: data => {
+                    offerClipboard: (data, isCurrent) => {
+                        if (!isCurrent()) throw new Error('the synthetic peer received an inactive clipboard offer')
                         const items = data.items()
                         try {
                             entry.sent.push(items.map(item => {
@@ -161,15 +167,13 @@ async function checkClipboard() {
         const button = requireValue(notice(both)?.querySelector('button.btn-primary'), 'the recovery notice button is missing')
         equal(button.textContent, 'Copy from remote desktop', 'recovery action')
         both.session.files.toast('Synthetic file offer', [{ label: 'Save to Downloads', run() {} }], 0)
-        Object.defineProperty(navigator.clipboard, 'write', {
-            ...writeDescriptor, value: async () => { throw new DOMException('fixture write refused', 'NotAllowedError') },
-        })
+        refuseWrite()
         try {
             button.click()
             await until(() => notice(both)?.textContent.includes('You can retry the copy'), 'retry feedback')
             equal(pending(both) === retry, true, 'failed write is still retryable')
         } finally {
-            Object.defineProperty(navigator.clipboard, 'write', writeDescriptor)
+            restoreGuardedWrite()
         }
         await checkLocal(local)
         await retry()
@@ -182,33 +186,53 @@ async function checkClipboard() {
         const receive = await openPane('fromRemote')
         equal(await desktop.sendClipboard(receive.session), false, 'sending is blocked in receive-only mode')
         focus(receive)
-        Object.defineProperty(navigator.clipboard, 'write', {
-            ...writeDescriptor, value: async () => { throw new DOMException('fixture write refused', 'NotAllowedError') },
-        })
+        refuseWrite()
         let obsolete
         try {
             offer(receive, 'Receive-only offer')
             obsolete = await until(() => pending(receive), 'receive-only copy recovery')
         } finally {
-            Object.defineProperty(navigator.clipboard, 'write', writeDescriptor)
+            restoreGuardedWrite()
         }
         await obsolete()
         await checkLocal('Receive-only offer')
 
-        Object.defineProperty(navigator.clipboard, 'write', {
-            ...writeDescriptor, value: async () => { throw new DOMException('fixture write refused', 'NotAllowedError') },
-        })
+        refuseWrite()
         let revoked
         try {
             offer(receive, 'Revoked offer')
             revoked = await until(() => pending(receive), 'copy to revoke')
         } finally {
-            Object.defineProperty(navigator.clipboard, 'write', writeDescriptor)
+            restoreGuardedWrite()
         }
-        equal(desktop.applyClipboard(receive.session, 'off'), true, 'live permission narrowing')
-        equal(pending(receive), undefined, 'revocation removes the action')
-        equal(notice(receive), null, 'revocation dismisses the notice')
-        await revoked()
+        let allowSerialization
+        const serialization = new Promise(resolve => { allowSerialization = resolve })
+        let serializing = false
+        let dispatched
+        setGuardedWrite(async ([item], current) => {
+            dispatched = await guardWrite([{
+                types: item.types,
+                async getType(type) {
+                    serializing = true
+                    await serialization
+                    return item.getType(type)
+                },
+            }], current)
+            return dispatched
+        })
+        const queued = revoked()
+        try {
+            await until(() => serializing, 'native clipboard serialization')
+            equal(dispatched, undefined, 'the write is held inside the native bridge')
+            equal(desktop.applyClipboard(receive.session, 'off'), true, 'live permission narrowing')
+            equal(pending(receive), undefined, 'revocation removes the action')
+            equal(notice(receive), null, 'revocation dismisses the notice')
+        } finally {
+            allowSerialization()
+            await queued
+            restoreGuardedWrite()
+        }
+        equal(dispatched, false, 'the native bridge skipped the stale write')
         await checkLocal('Receive-only offer')
         equal(receive.sent.length, 0, 'receive-only sent nothing')
         await closePane(receive)
@@ -218,9 +242,40 @@ async function checkClipboard() {
         equal(pending(off), undefined, 'off does not provide a recovery action')
         await revoked()
         await checkLocal('Receive-only offer')
+        await closePane(off)
+
+        const permissions = requireValue(navigator.permissions, 'the WebKit Permissions API is missing')
+        const queryDescriptor = Object.getOwnPropertyDescriptor(permissions, 'query')
+        const realQuery = permissions.query.bind(permissions)
+        const readDescriptor = Object.getOwnPropertyDescriptor(navigator.clipboard, 'read')
+        for (const state of ['denied', 'prompt']) {
+            const status = Object.assign(new EventTarget(), { state })
+            let reads = 0
+            Object.defineProperty(permissions, 'query', {
+                configurable: true, value: name => name.name === 'clipboard-read' ? Promise.resolve(status) : realQuery(name),
+            })
+            Object.defineProperty(navigator.clipboard, 'read', {
+                ...readDescriptor, value: async () => { reads++; return [] },
+            })
+            try {
+                const blocked = await openPane('both')
+                focus(blocked)
+                const manualError = await blocked.session.ui.sendClipboardData().then(() => null, error => error.backtrace())
+                equal(manualError, state === 'denied' ? 'Clipboard read permission is denied.' : 'Clipboard read permission is not granted.',
+                    'manual sending is blocked by ' + state)
+                await delay(125)
+                equal(reads, 0, 'the trusted WebKit clipboard is never read under ' + state)
+                equal(blocked.sent, [], 'nothing is sent under ' + state)
+                await closePane(blocked)
+            } finally {
+                if (queryDescriptor) Object.defineProperty(permissions, 'query', queryDescriptor)
+                else delete permissions.query
+                Object.defineProperty(navigator.clipboard, 'read', readDescriptor)
+            }
+        }
         return true
     } finally {
-        Object.defineProperty(navigator.clipboard, 'write', writeDescriptor)
+        restoreGuardedWrite()
         if (realDocumentFocus) Object.defineProperty(document, 'hasFocus', realDocumentFocus)
         else delete document.hasFocus
         desktop.connect = originalConnect

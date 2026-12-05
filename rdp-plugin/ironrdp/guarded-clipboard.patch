@@ -1,0 +1,1384 @@
+diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
+index 078edcf..7d27b38 100644
+--- a/crates/ironrdp-web/src/clipboard.rs
++++ b/crates/ironrdp-web/src/clipboard.rs
+@@ -79,8 +79,12 @@ impl WasmClipboardMessageProxy {
+
+     /// Send messages which require action on CLIPRDR SVC
+     pub(crate) fn send_cliprdr_message(&self, message: ClipboardMessage) {
+-        if self.tx.unbounded_send(RdpInputEvent::Cliprdr(message)).is_err() {
+-            error!("Failed to send os clipboard message, receiver is closed");
++        self.send_offer_message(message, None);
++    }
++
++    fn send_offer_message(&self, message: ClipboardMessage, authority: Option<js_sys::Function>) {
++        if self.tx.unbounded_send(RdpInputEvent::Cliprdr(message, authority)).is_err() {
++            error!("Failed to send clipboard offer message, receiver is closed");
+         }
+     }
+
+@@ -99,7 +103,7 @@ impl WasmClipboardMessageProxy {
+ /// Messages sent by the JS code or CLIPRDR to the backend implementation.
+ #[derive(Debug)]
+ pub(crate) enum WasmClipboardBackendMessage {
+-    LocalClipboardChanged(ClipboardData),
++    LocalClipboardChanged(ClipboardData, Option<js_sys::Function>),
+     RemoteDataRequest(ClipboardFormatId),
+
+     RemoteClipboardChanged(Vec<ClipboardFormat>),
+@@ -218,6 +222,7 @@ pub(crate) enum WasmClipboardBackendMessage {
+ /// kept alive until session is terminated.
+ pub(crate) struct WasmClipboard {
+     local_clipboard: Option<ClipboardData>,
++    offer_authority: Option<js_sys::Function>,
+     remote_clipboard: ClipboardData,
+
+     remote_mapping: HashMap<ClipboardFormatId, String>,
+@@ -248,10 +253,16 @@ pub(crate) struct JsClipboardCallbacks {
+     pub(crate) on_format_list_response: Option<js_sys::Function>,
+ }
+
++// An absent callback is the original unguarded backend API. A present callback must return true.
++pub(crate) fn offer_is_current(authority: Option<&js_sys::Function>) -> bool {
++    authority.is_none_or(|check| check.call0(&JsValue::NULL).ok().and_then(|result| result.as_bool()) == Some(true))
++}
++
+ impl WasmClipboard {
+     pub(crate) fn new(message_proxy: WasmClipboardMessageProxy, js_callbacks: JsClipboardCallbacks) -> Self {
+         Self {
+             local_clipboard: None,
++            offer_authority: None,
+             remote_clipboard: ClipboardData::new(),
+             proxy: message_proxy,
+             js_callbacks,
+@@ -272,7 +283,7 @@ impl WasmClipboard {
+     fn handle_local_clipboard_changed(
+         &mut self,
+         clipboard_data: ClipboardData,
+-    ) -> anyhow::Result<Vec<ClipboardFormat>> {
++    ) -> Vec<ClipboardFormat> {
+         let mut formats = Vec::new();
+         clipboard_data.items().iter().for_each(|item| {
+             match item.mime_type.as_str() {
+@@ -303,7 +314,7 @@ impl WasmClipboard {
+
+         trace!(?formats, "Sending clipboard formats");
+
+-        Ok(formats)
++        formats
+     }
+
+     fn process_remote_data_request(
+@@ -583,19 +594,19 @@ impl WasmClipboard {
+     /// Process backend event. This method should be called from the main event loop.
+     pub(crate) fn process_event(&mut self, event: WasmClipboardBackendMessage) -> anyhow::Result<()> {
+         match event {
+-            WasmClipboardBackendMessage::LocalClipboardChanged(clipboard_data) => {
+-                match self.handle_local_clipboard_changed(clipboard_data) {
+-                    Ok(formats) => {
+-                        self.proxy
+-                            .send_cliprdr_message(ClipboardMessage::SendInitiateCopy(formats));
+-                    }
+-                    Err(e) => {
+-                        // Not a critical error, we could skip single clipboard update.
+-                        error!(error = format!("{e:#}"), "Failed to handle local clipboard change");
+-                    }
++            WasmClipboardBackendMessage::LocalClipboardChanged(clipboard_data, authority) => {
++                if !offer_is_current(authority.as_ref()) {
++                    return Ok(());
+                 }
++                let formats = self.handle_local_clipboard_changed(clipboard_data);
++                self.offer_authority = authority.clone();
++                self.proxy.send_offer_message(ClipboardMessage::SendInitiateCopy(formats), authority);
+             }
+             WasmClipboardBackendMessage::RemoteDataRequest(format) => {
++                if !offer_is_current(self.offer_authority.as_ref()) {
++                    self.local_clipboard = None;
++                    self.offer_authority = None;
++                }
+                 let message = match self.process_remote_data_request(format) {
+                     Ok(message) => message,
+                     Err(e) => {
+@@ -604,8 +615,10 @@ impl WasmClipboard {
+                         FormatDataResponse::new_error()
+                     }
+                 };
+-                self.proxy
+-                    .send_cliprdr_message(ClipboardMessage::SendFormatData(message));
++                self.proxy.send_offer_message(
++                    ClipboardMessage::SendFormatData(message),
++                    self.offer_authority.clone(),
++                );
+             }
+             WasmClipboardBackendMessage::RemoteClipboardChanged(formats) => {
+                 match self.process_remote_clipboard_changed(formats) {
+@@ -655,7 +668,7 @@ impl WasmClipboard {
+                 } else {
+                     // If no initial clipboard callback was set, send empty format list instead
+                     return self
+-                        .process_event(WasmClipboardBackendMessage::LocalClipboardChanged(ClipboardData::new()));
++                        .process_event(WasmClipboardBackendMessage::LocalClipboardChanged(ClipboardData::new(), None));
+                 }
+             }
+             WasmClipboardBackendMessage::FileListAdvertise { files, clip_data_id } => {
+@@ -1253,6 +1266,54 @@ mod tests {
+         }
+     }
+
++    #[cfg(target_arch = "wasm32")]
++    #[wasm_bindgen_test::wasm_bindgen_test]
++    fn revoked_browser_offer_fails_on_the_backend_and_a_fresh_offer_can_reply() {
++        use std::cell::Cell;
++        use std::rc::Rc;
++
++        let (proxy, mut rx) = create_test_proxy();
++        let mut clipboard = WasmClipboard::new(proxy, create_test_callbacks());
++        let mut backend = clipboard.backend();
++        let current = Rc::new(Cell::new(true));
++        let current_for_offer = Rc::clone(&current);
++        let authority = Closure::<dyn Fn() -> bool>::new(move || current_for_offer.get());
++        let offer = |text: &str, authority: &js_sys::Function| {
++            let mut data = ClipboardData::new();
++            data.items.push(ClipboardItem::new_text("text/plain", text.to_owned()));
++            WasmClipboardBackendMessage::LocalClipboardChanged(data, Some(authority.clone()))
++        };
++        let request = |clipboard: &mut WasmClipboard,
++                       backend: &mut WasmClipboardBackend,
++                       rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>| {
++            backend.on_format_data_request(FormatDataRequest { format: ClipboardFormatId::CF_UNICODETEXT });
++            let RdpInputEvent::ClipboardBackend(event) = rx.try_recv().unwrap() else {
++                panic!("expected an incoming format-data request")
++            };
++            clipboard.process_event(event).unwrap();
++            let RdpInputEvent::Cliprdr(ClipboardMessage::SendFormatData(response), _) = rx.try_recv().unwrap() else {
++                panic!("expected a format-data response")
++            };
++            (response.is_error(), response.data().to_vec())
++        };
++
++        // Use the real backend callback for remote requests and verify literal UTF-16LE payloads.
++        clipboard.process_event(offer("A", authority.as_ref().unchecked_ref())).unwrap();
++        let RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(formats), _) = rx.try_recv().unwrap() else {
++            panic!("expected an offered format")
++        };
++        assert_eq!(formats[0].id(), ClipboardFormatId::CF_UNICODETEXT);
++        assert_eq!(request(&mut clipboard, &mut backend, &mut rx), (false, vec![0x41, 0, 0, 0]));
++        current.set(false);
++        assert_eq!(request(&mut clipboard, &mut backend, &mut rx), (true, vec![]));
++        assert!(clipboard.local_clipboard.is_none());
++
++        let fresh = js_sys::Function::new_no_args("return true");
++        clipboard.process_event(offer("B", &fresh)).unwrap();
++        assert!(matches!(rx.try_recv().unwrap(), RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(_), _)));
++        assert_eq!(request(&mut clipboard, &mut backend, &mut rx), (false, vec![0x42, 0, 0, 0]));
++    }
++
+     #[test]
+     fn test_wasm_clipboard_backend_new() {
+         let (proxy, _rx) = create_test_proxy();
+@@ -1273,7 +1334,7 @@ mod tests {
+         data.items
+             .push(ClipboardItem::new_text("text/plain", "Hello World".to_owned()));
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         // Should contain CF_UNICODETEXT
+         assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT));
+@@ -1289,7 +1350,7 @@ mod tests {
+         data.items
+             .push(ClipboardItem::new_text("text/html", "<p>Hello</p>".to_owned()));
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         // Should contain CF_UNICODETEXT, HTML Format, and text/html
+         assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT));
+@@ -1307,7 +1368,7 @@ mod tests {
+         let png_data = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]; // PNG magic
+         data.items.push(ClipboardItem::new_binary("image/png", png_data));
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         // Should contain CF_DIBV5, PNG, and image/png
+         assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_DIBV5));
+@@ -1337,7 +1398,7 @@ mod tests {
+         let mut data = ClipboardData::new();
+         data.items
+             .push(ClipboardItem::new_text("text/plain", "Hello World".to_owned()));
+-        clipboard.handle_local_clipboard_changed(data).unwrap();
++        clipboard.handle_local_clipboard_changed(data);
+
+         let response = clipboard
+             .process_remote_data_request(ClipboardFormatId::CF_UNICODETEXT)
+@@ -1357,7 +1418,7 @@ mod tests {
+
+         // Check message was sent
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(_)) => {}
++            Ok(RdpInputEvent::Cliprdr(_, None)) => {}
+             _ => panic!("Expected Cliprdr message"),
+         }
+     }
+@@ -1417,13 +1478,13 @@ mod tests {
+         data.items
+             .push(ClipboardItem::new_text("text/plain", "test".to_owned()));
+
+-        let result = clipboard.process_event(WasmClipboardBackendMessage::LocalClipboardChanged(data));
++        let result = clipboard.process_event(WasmClipboardBackendMessage::LocalClipboardChanged(data, None));
+
+         assert!(result.is_ok());
+
+         // Should have sent SendInitiateCopy message
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(_))) => {}
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(_), None)) => {}
+             _ => panic!("Expected SendInitiateCopy message"),
+         }
+     }
+@@ -1438,7 +1499,7 @@ mod tests {
+         let mut data = ClipboardData::new();
+         data.items
+             .push(ClipboardItem::new_text("text/plain", "test".to_owned()));
+-        clipboard.handle_local_clipboard_changed(data).unwrap();
++        clipboard.handle_local_clipboard_changed(data);
+
+         // Clear the SendInitiateCopy message
+         let _ = rx.try_recv();
+@@ -1451,7 +1512,7 @@ mod tests {
+
+         // Should have sent SendFormatData message
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendFormatData(_))) => {}
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendFormatData(_), None)) => {}
+             _ => panic!("Expected SendFormatData message"),
+         }
+     }
+@@ -1471,7 +1532,7 @@ mod tests {
+
+         // Should have sent SendFormatData with error
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendFormatData(response))) => {
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendFormatData(response), None)) => {
+                 assert!(response.is_error());
+             }
+             _ => panic!("Expected SendFormatData error message"),
+@@ -1503,7 +1564,7 @@ mod tests {
+
+         // Should fall back to sending empty LocalClipboardChanged
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(formats))) => {
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiateCopy(formats), None)) => {
+                 assert!(formats.is_empty()); // Empty clipboard
+             }
+             _ => panic!("Expected empty SendInitiateCopy message"),
+@@ -1548,7 +1609,7 @@ mod tests {
+         data.items
+             .push(ClipboardItem::new_text("text/html", "<p>html</p>".to_owned()));
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         // Should contain formats for both text and HTML
+         assert!(formats.len() >= 3); // CF_UNICODETEXT, HTML Format, text/html
+@@ -1562,7 +1623,7 @@ mod tests {
+
+         let data = ClipboardData::new(); // Empty
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         assert!(formats.is_empty());
+     }
+@@ -1577,7 +1638,7 @@ mod tests {
+         data.items
+             .push(ClipboardItem::new_binary("application/octet-stream", vec![1, 2, 3]));
+
+-        let formats = clipboard.handle_local_clipboard_changed(data).unwrap();
++        let formats = clipboard.handle_local_clipboard_changed(data);
+
+         // Unsupported MIME type should not generate any formats
+         assert!(formats.is_empty());
+@@ -1707,7 +1768,7 @@ mod tests {
+             .unwrap();
+
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
+                 assert_eq!(format, ClipboardFormatId::new(0xC080));
+             }
+             other => panic!("Expected SendInitiatePaste for file format, got: {other:?}"),
+@@ -1737,7 +1798,7 @@ mod tests {
+
+         // Step 2: Should get SendInitiatePaste for text first
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
+                 assert_eq!(format, ClipboardFormatId::CF_UNICODETEXT);
+             }
+             other => panic!("Expected SendInitiatePaste for CF_UNICODETEXT, got: {other:?}"),
+@@ -1752,7 +1813,7 @@ mod tests {
+
+         // Step 4: After text is done, should get SendInitiatePaste for file format
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
+                 assert_eq!(
+                     format,
+                     ClipboardFormatId::new(0xC080),
+diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
+index ada5ca9..18a4637 100644
+--- a/crates/ironrdp-web/src/lib.rs
++++ b/crates/ironrdp-web/src/lib.rs
+@@ -52,4 +52,13 @@ mod wasm_bridge {
+     }
+
+     iron_remote_desktop::make_bridge!(Api);
++
++    #[wasm_bindgen::prelude::wasm_bindgen]
++    impl Session {
++        /// Queue a browser clipboard offer whose permission can expire while the response is in flight.
++        #[wasm_bindgen(js_name = offerClipboard)]
++        pub fn offer_clipboard(&self, data: &ClipboardData, is_current: js_sys::Function) -> Result<(), IronError> {
++            self.0.offer_clipboard(&data.0, Some(is_current)).map_err(IronError)
++        }
++    }
+ }
+diff --git a/crates/ironrdp-web/src/monitor_layout_tests.rs b/crates/ironrdp-web/src/monitor_layout_tests.rs
+index 3243871..4a0a924 100644
+--- a/crates/ironrdp-web/src/monitor_layout_tests.rs
++++ b/crates/ironrdp-web/src/monitor_layout_tests.rs
+@@ -162,10 +162,14 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
+         render_canvas: canvas,
+         set_cursor_style_callback: js_sys::Function::new_no_args(""),
+         set_cursor_style_callback_context: JsValue::NULL,
++        canvas_resized_callback: None,
+         audio_playback_callback: None,
++        audio_input_callback: None,
++        audio_input: None,
+         camera_callback: None,
+         camera: None,
+         monitor_layout_callback: Some(callback),
++        h264_decoder: None,
+         input_events_rx: RefCell::new(Some(input_events_rx)),
+         rdp_reader: RefCell::new(Some(reader)),
+         clipboard: RefCell::new(Some(None)),
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index 9919219..de4f479 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1,6 +1,7 @@
+ use core::cell::RefCell;
+ use core::net::{Ipv4Addr, SocketAddrV4};
+ use core::num::NonZeroU32;
++use core::pin::Pin;
+ use core::time::Duration;
+ use std::borrow::Cow;
+ use std::rc::Rc;
+@@ -17,7 +18,7 @@ use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend,
+ use anyhow::Context as _;
+ use base64::Engine as _;
+ use futures_channel::mpsc;
+-use futures_util::io::{ReadHalf, WriteHalf};
++use futures_util::io::{AsyncWrite, ReadHalf, WriteHalf};
+ use futures_util::{AsyncWriteExt as _, FutureExt as _, StreamExt as _, select};
+ use gloo_net::websocket;
+ use gloo_net::websocket::futures::WebSocket;
+@@ -25,7 +26,9 @@ use gloo_timers::future::IntervalStream;
+ use iron_remote_desktop::{CursorStyle, DesktopSize, Extension, IronErrorKind};
+ use ironrdp::cliprdr::CliprdrClient;
+ use ironrdp::cliprdr::backend::ClipboardMessage;
+-use ironrdp::cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
++use ironrdp::cliprdr::pdu::{
++    FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataResponse,
++};
+ use ironrdp::connector::connection_activation::ConnectionActivationState;
+ use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
+ use ironrdp::connector::{self, ClientConnector, Credentials};
+@@ -931,7 +934,7 @@ pub(crate) type FastPathInputEvents = smallvec::SmallVec<[FastPathInputEvent; 2]
+
+ #[derive(Debug)]
+ pub(crate) enum RdpInputEvent {
+-    Cliprdr(ClipboardMessage),
++    Cliprdr(ClipboardMessage, Option<js_sys::Function>),
+     ClipboardBackend(WasmClipboardBackendMessage),
+     /// Printer backend → event loop: a print job finished and its bytes are
+     /// ready for delivery to JS. See [`crate::printer::PrinterBackendMessage`].
+@@ -978,7 +981,7 @@ impl iron_remote_desktop::SessionTerminationInfo for SessionTerminationInfo {
+ pub(crate) struct Session {
+     desktop_size: connector::DesktopSize,
+     input_database: RefCell<ironrdp::input::Database>,
+-    writer_tx: mpsc::UnboundedSender<Vec<u8>>,
++    writer_tx: mpsc::UnboundedSender<WriterFrame>,
+     input_events_tx: mpsc::UnboundedSender<RdpInputEvent>,
+
+     render_canvas: HtmlCanvasElement,
+@@ -1166,13 +1169,17 @@ impl iron_remote_desktop::Session for Session {
+                     let event = input_events.context("read next input events")?;
+
+                     match event {
+-                        RdpInputEvent::Cliprdr(message) => {
++                        RdpInputEvent::Cliprdr(message, authority) => {
++                            let guarded_response = authority.is_some() && matches!(message, ClipboardMessage::SendFormatData(_));
+                             if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                 if let Some(svc_messages) = match message {
+-                                    ClipboardMessage::SendInitiateCopy(formats) => Some(
+-                                        cliprdr.initiate_copy(&formats)
+-                                            .context("cliprdr initiate copy")?
+-                                    ),
++                                    ClipboardMessage::SendInitiateCopy(formats) => {
++                                        if clipboard::offer_is_current(authority.as_ref()) {
++                                            Some(cliprdr.initiate_copy(&formats).context("cliprdr initiate copy")?)
++                                        } else {
++                                            None
++                                        }
++                                    }
+                                     ClipboardMessage::SendInitiateFileCopy(files) => Some(
+                                         cliprdr.initiate_file_copy(files)
+                                             .context("cliprdr initiate file copy")?
+@@ -1198,9 +1205,19 @@ impl iron_remote_desktop::Session for Session {
+                                         None
+                                     }
+                                 } {
+-                                    let frame = active_stage.process_svc_processor_messages(svc_messages)?;
+-                                    // Send the messages to the server
+-                                    vec![ActiveStageOutput::ResponseFrame(frame)]
++                                    let rejected = if guarded_response {
++                                        Some(cliprdr.submit_format_data(FormatDataResponse::new_error())
++                                            .context("cliprdr submit format failure")?)
++                                    } else {
++                                        None
++                                    };
++                                    let bytes = active_stage.process_svc_processor_messages(svc_messages)?;
++                                    let revoked = rejected
++                                        .map(|messages| active_stage.process_svc_processor_messages(messages))
++                                        .transpose()?;
++                                    self.writer_tx.unbounded_send(WriterFrame { bytes, authority, revoked })
++                                        .context("Send clipboard frame to writer task")?;
++                                    Vec::new()
+                                 } else {
+                                     // No messages to send to the server
+                                     Vec::new()
+@@ -1428,7 +1445,7 @@ impl iron_remote_desktop::Session for Session {
+                 match out {
+                     ActiveStageOutput::ResponseFrame(frame) => {
+                         self.writer_tx
+-                            .unbounded_send(frame)
++                            .unbounded_send(WriterFrame::plain(frame))
+                             .context("Send frame to writer task")?;
+                     }
+                     ActiveStageOutput::GraphicsUpdate(region) => {
+@@ -1554,7 +1571,7 @@ impl iron_remote_desktop::Session for Session {
+
+                             if written.size().is_some() {
+                                 self.writer_tx
+-                                    .unbounded_send(buf.filled().to_vec())
++                                    .unbounded_send(WriterFrame::plain(buf.filled().to_vec()))
+                                     .context("Send frame to writer task")?;
+                             }
+
+@@ -1674,7 +1691,7 @@ impl iron_remote_desktop::Session for Session {
+         let frame = ironrdp::core::encode_vec(&fastpath_input).context("FastPathInput encoding")?;
+
+         self.writer_tx
+-            .unbounded_send(frame)
++            .unbounded_send(WriterFrame::plain(frame))
+             .context("Send frame to writer task")?;
+
+         Ok(())
+@@ -1689,13 +1706,7 @@ impl iron_remote_desktop::Session for Session {
+     }
+
+     async fn on_clipboard_paste(&self, content: &Self::ClipboardData) -> Result<(), Self::Error> {
+-        self.input_events_tx
+-            .unbounded_send(RdpInputEvent::ClipboardBackend(
+-                WasmClipboardBackendMessage::LocalClipboardChanged(content.clone()),
+-            ))
+-            .context("send clipboard backend event")?;
+-
+-        Ok(())
++        self.offer_clipboard(content, None)
+     }
+
+     fn resize(
+@@ -1820,6 +1831,21 @@ impl iron_remote_desktop::Session for Session {
+     }
+ }
+
++impl Session {
++    pub(crate) fn offer_clipboard(
++        &self,
++        content: &ClipboardData,
++        authority: Option<js_sys::Function>,
++    ) -> Result<(), IronError> {
++        self.input_events_tx
++            .unbounded_send(RdpInputEvent::ClipboardBackend(
++                WasmClipboardBackendMessage::LocalClipboardChanged(content.clone(), authority),
++            ))
++            .context("send clipboard backend event")?;
++        Ok(())
++    }
++}
++
+ fn into_object(val: JsValue) -> Result<js_sys::Object, IronError> {
+     val.dyn_into::<js_sys::Object>()
+         .map_err(|_| anyhow::anyhow!("expected object").into())
+@@ -2077,42 +2103,147 @@ fn build_config(
+     }
+ }
+
+-async fn writer_task(
+-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+-    rdp_writer: WriteHalf<WebSocket>,
++#[derive(Debug)]
++struct WriterFrame {
++    bytes: Vec<u8>,
++    authority: Option<js_sys::Function>,
++    // A revoked announcement is dropped. A data request still needs a failure response.
++    revoked: Option<Vec<u8>>,
++}
++
++impl WriterFrame {
++    fn plain(bytes: Vec<u8>) -> Self {
++        Self {
++            bytes,
++            authority: None,
++            revoked: None,
++        }
++    }
++}
++
++async fn write_frame(
++    writer: &mut (impl AsyncWrite + Unpin),
++    frame: WriterFrame,
+     outbound_limit: Option<usize>,
+-) {
+-    debug!("writer task started");
++) -> std::io::Result<()> {
++    // Recheck on every pending poll until the first byte reaches the socket. Once a PDU starts,
++    // finish its remaining chunks to preserve framing.
++    let max_chunk = outbound_limit.unwrap_or(usize::MAX);
++    let first_write = core::future::poll_fn(|cx| {
++        let bytes = if clipboard::offer_is_current(frame.authority.as_ref()) {
++            frame.bytes.as_slice()
++        } else if let Some(revoked) = &frame.revoked {
++            revoked.as_slice()
++        } else {
++            return core::task::Poll::Ready(Ok(None));
++        };
++        if bytes.is_empty() {
++            return core::task::Poll::Ready(Ok(None));
++        }
++        let first_chunk = bytes.len().min(max_chunk);
++        Pin::new(&mut *writer)
++            .poll_write(cx, &bytes[..first_chunk])
++            .map_ok(|written| Some((bytes, first_chunk, written)))
++    })
++    .await?;
++    if let Some((bytes, first_chunk, written)) = first_write {
++        if written == 0 {
++            return Err(std::io::ErrorKind::WriteZero.into());
++        }
++        writer.write_all(&bytes[written..first_chunk]).await?;
++        writer.flush().await?;
++        for chunk in bytes[first_chunk..].chunks(max_chunk) {
++            writer.write_all(chunk).await?;
++            writer.flush().await?;
++        }
++    }
+
+-    async fn inner(
+-        mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+-        mut rdp_writer: WriteHalf<WebSocket>,
+-        outbound_limit: Option<usize>,
+-    ) -> anyhow::Result<()> {
+-        while let Some(frame) = rx.next().await {
+-            match outbound_limit {
+-                Some(max_size) if frame.len() > max_size => {
+-                    // Send in chunks.
+-                    for chunk in frame.chunks(max_size) {
+-                        rdp_writer.write_all(chunk).await.context("couldn't write chunk")?;
+-                        rdp_writer.flush().await.context("couldn't flush chunk")?;
+-                    }
+-                }
+-                _ => {
+-                    // Send complete frame (default case).
+-                    rdp_writer.write_all(&frame).await.context("couldn't write frame")?;
+-                    rdp_writer.flush().await.context("couldn't flush frame")?;
++    Ok(())
++}
++
++#[cfg(all(test, target_arch = "wasm32"))]
++mod clipboard_writer_tests {
++    use std::cell::Cell;
++    use std::task::{Context, Poll};
++
++    use futures_util::io::Cursor;
++    use wasm_bindgen::prelude::*;
++
++    use super::*;
++
++    #[wasm_bindgen_test::wasm_bindgen_test]
++    async fn substitutes_protocol_failure_when_a_queued_clipboard_response_is_revoked() {
++        struct DelayedWriter {
++            blocked: bool,
++            bytes: Vec<u8>,
++        }
++
++        impl AsyncWrite for DelayedWriter {
++            fn poll_write(
++                mut self: Pin<&mut Self>,
++                cx: &mut Context<'_>,
++                bytes: &[u8],
++            ) -> Poll<std::io::Result<usize>> {
++                if core::mem::take(&mut self.blocked) {
++                    cx.waker().wake_by_ref();
++                    return Poll::Pending;
+                 }
++                self.bytes.extend_from_slice(bytes);
++                Poll::Ready(Ok(bytes.len()))
++            }
++
++            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++                Poll::Ready(Ok(()))
++            }
++
++            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++                Poll::Ready(Ok(()))
+             }
+         }
+
+-        Ok(())
++        let granted = Rc::new(Cell::new(true));
++        let granted_for_offer = Rc::clone(&granted);
++        let authority = Closure::<dyn Fn() -> bool>::new(move || granted_for_offer.get());
++        // Literal CLIPRDR FormatDataResponse PDUs: CB_RESPONSE_OK for "A" and an empty CB_RESPONSE_FAIL.
++        let success = [5, 0, 1, 0, 4, 0, 0, 0, 0x41, 0, 0, 0];
++        let failure = [5, 0, 2, 0, 0, 0, 0, 0];
++        let response = || WriterFrame {
++            bytes: success.to_vec(),
++            authority: Some(authority.as_ref().unchecked_ref::<js_sys::Function>().clone()),
++            revoked: Some(failure.to_vec()),
++        };
++        let mut writer = Cursor::new(Vec::new());
++        write_frame(&mut writer, response(), None).await.unwrap();
++        assert_eq!(writer.into_inner(), success);
++
++        let mut delayed = DelayedWriter {
++            blocked: true,
++            bytes: Vec::new(),
++        };
++        {
++            let mut write = core::pin::pin!(write_frame(&mut delayed, response(), Some(6)));
++            assert!(futures_util::poll!(&mut write).is_pending());
++            granted.set(false);
++            write.await.unwrap();
++        }
++        assert_eq!(delayed.bytes, failure);
+     }
++}
+
+-    match inner(rx, rdp_writer, outbound_limit).await {
+-        Ok(()) => debug!("writer task ended gracefully"),
+-        Err(e) => error!("writer task ended unexpectedly: {e:#}"),
++async fn writer_task(
++    mut rx: mpsc::UnboundedReceiver<WriterFrame>,
++    mut rdp_writer: WriteHalf<WebSocket>,
++    outbound_limit: Option<usize>,
++) {
++    debug!("writer task started");
++
++    while let Some(frame) = rx.next().await {
++        if let Err(error) = write_frame(&mut rdp_writer, frame, outbound_limit).await {
++            error!("writer task ended unexpectedly: {error:#}");
++            return;
++        }
+     }
++    debug!("writer task ended gracefully");
+ }
+
+ struct ConnectParams {
+diff --git a/web-client/iron-remote-desktop/src/interfaces/Session.ts b/web-client/iron-remote-desktop/src/interfaces/Session.ts
+index 887c2a9..7f8695e 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/Session.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/Session.ts
+@@ -13,6 +13,7 @@ export interface Session {
+     shutdown(): void;
+     free?(): void;
+     onClipboardPaste(data: ClipboardData): Promise<void>;
++    offerClipboard?(data: ClipboardData, isCurrent: () => boolean): void;
+     resize(
+         width: number,
+         height: number,
+diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+index 84b28be..4ac2278 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+@@ -39,6 +39,7 @@ export interface UserInteraction {
+     resize(width: number, height: number, scale?: number): void;
+
+     setEnableClipboard(enable: boolean): void;
++    setClipboardAccess(maySend: () => boolean, mayReceive: () => boolean): void;
+
+     setEnableAutoClipboard(enable: boolean): void;
+
+diff --git a/web-client/iron-remote-desktop/src/services/PublicAPI.ts b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+index cf475c0..638545a 100644
+--- a/web-client/iron-remote-desktop/src/services/PublicAPI.ts
++++ b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+@@ -141,6 +141,7 @@ export class PublicAPI {
+             setCursorStyleOverride: this.setCursorStyleOverride.bind(this),
+             resize: this.resize.bind(this),
+             setEnableClipboard: this.setEnableClipboard.bind(this),
++            setClipboardAccess: (maySend, mayReceive) => this.clipboardService.setClipboardAccess(maySend, mayReceive),
+             setEnableAutoClipboard: this.setEnableAutoClipboard.bind(this),
+             hasRemoteClipboardData: () => this.clipboardService.hasRemoteClipboardData(),
+             saveRemoteClipboardData: this.saveRemoteClipboardData.bind(this),
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+index 515d1ed..f814c2e 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -9,6 +9,7 @@ const MARKER_MIME = 'application/x-ironrdp-remote-clipboard';
+ const MARKER_FORMAT = 'web ' + MARKER_MIME;
+
+ type ClipboardContents = Record<string, string | Uint8Array>;
++type ClipboardReadQuery = PermissionStatus | 'unsupported' | 'failed';
+
+ // A marked write can survive conversion of its standard formats, a reload, or a move through clipboard history.
+ type ClipboardEntry = { marker: string } | { contents: ClipboardContents } | null;
+@@ -47,6 +48,10 @@ function sameEntry(a: ClipboardEntry, b: ClipboardEntry): boolean {
+     return 'contents' in b && sameContents(a.contents, b.contents);
+ }
+
++type GuardedClipboard = Clipboard & {
++    writeIfCurrent?(content: string | ClipboardItem[], isCurrent: () => boolean): Promise<boolean>;
++};
++
+ interface PendingCopy {
+     data: ClipboardData;
+     expected: DocumentClipboard['observed'];
+@@ -116,6 +121,12 @@ export class ClipboardService {
+     // Aborting it removes the listener that restarts monitoring once the `clipboard-read` permission is granted.
+     private resumeOnGrant?: AbortController;
+     private readPermission: PermissionStatus | null = null;
++    private permissionListener?: AbortController;
++    private nativeClipboard = false;
++    private nativeReadQueryFailed = false;
++    private maySend = () => true;
++    private mayReceive = () => true;
++    private readRevision = 0;
+     // While paused (see setPaused), the clipboard goes neither way.
+     private paused: boolean = false;
+     // Whether the latest clipboard announced to the server is the one this side sent, as far as this side knows: the
+@@ -146,6 +157,26 @@ export class ClipboardService {
+         this.monitoringSuppressed = false;
+     }
+
++    setClipboardAccess(maySend: () => boolean, mayReceive: () => boolean): void {
++        this.maySend = maySend;
++        this.mayReceive = mayReceive;
++        if (!maySend()) this.revokeLocalOffer();
++        if (!mayReceive()) this.clearRemoteCopy();
++    }
++
++    private revokeLocalOffer(): void {
++        this.readRevision++;
++        this.lastSentObserved = null;
++        this.lastSentClipboardData = null;
++        if (this.offeredLatest) {
++            this.offeredLatest = false;
++            // An upload has its own FormatList. Withdrawing the browser offer must leave that list in place.
++            if (!this.monitoringSuppressed) {
++                void this.remoteDesktopService.onClipboardChangedEmpty().catch(console.error);
++            }
++        }
++    }
++
+     /**
+      * Pauses the clipboard both ways, or resumes it: for a session that is only watched, say. While paused, the local
+      * clipboard is neither read nor sent, and what the server's clipboard gets is dropped, not kept for later. Pausing
+@@ -166,6 +197,7 @@ export class ClipboardService {
+             }
+             return;
+         }
++        this.readRevision++;
+         this.clearRemoteCopy();
+         if (this.offeredLatest) {
+             this.offeredLatest = false;
+@@ -211,10 +243,12 @@ export class ClipboardService {
+      */
+     dispose(): void {
+         this.disposed = true;
++        this.permissionListener?.abort();
+         this.stopMonitoring();
+     }
+
+     async initClipboard(nativeClipboard = false) {
++        this.nativeClipboard = nativeClipboard === true;
+         // Clipboard API is available only in secure contexts (HTTPS).
+         if (!window.isSecureContext) {
+             this.remoteDesktopService.emitWarningEvent('Clipboard is available only in secure contexts (HTTPS).');
+@@ -240,9 +274,11 @@ export class ClipboardService {
+
+         // A live PermissionStatus can change while connected or between connections. A denied read
+         // suspends polling, but says nothing about the browser's ability to write incoming data.
+-        if (this.ClipboardApiSupported === ClipboardApiSupported.Full) {
+-            this.readPermission = await this.queryClipboardReadPermission();
+-            if (!this.readPermission) {
++        if (this.ClipboardApiSupported === ClipboardApiSupported.Full || this.nativeClipboard) {
++            const permission = await this.queryClipboardReadPermission();
++            if (this.disposed) return;
++            this.observeReadPermission(permission);
++            if (!this.readPermission && this.ClipboardApiSupported === ClipboardApiSupported.Full) {
+                 const isWebKit =
+                     /AppleWebKit\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
+                 if (isWebKit) {
+@@ -256,7 +292,7 @@ export class ClipboardService {
+                     if (this.remoteDesktopService.autoClipboard && nativeClipboard !== true) {
+                         this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
+                     }
+-                } else {
++                } else if (!this.nativeClipboard || permission === 'unsupported') {
+                     try {
+                         // Try to read clipboard to check if the asyncClipboard pref is enabled
+                         await navigator.clipboard.read();
+@@ -290,7 +326,7 @@ export class ClipboardService {
+                 this.remoteDesktopService.sessionStartedObservable.subscribe(() => {
+                     if (this.disposed) return;
+                     this.monitoringActive = true;
+-                    if (this.readPermission?.state === 'denied') {
++                    if (this.readPermission && this.isClipboardReadBlocked()) {
+                         this.resumeMonitoringOnceGranted(this.readPermission, this.monitoringGeneration);
+                     } else {
+                         this.scheduleOnMonitorClipboardUpdate();
+@@ -313,7 +349,7 @@ export class ClipboardService {
+         if (data === null) {
+             throwIronError('The server did not send the clipboard data.');
+         }
+-        if (mayWrite && !mayWrite()) {
++        if (!this.mayReceive() || (mayWrite && !mayWrite())) {
+             throwIronError('The remote clipboard copy is no longer allowed.');
+         }
+         if (this.shared.writing) {
+@@ -334,6 +370,11 @@ export class ClipboardService {
+         mayWrite?: () => boolean,
+     ): Promise<void> {
+         const revision = this.remoteCopyRevision;
++        const autoMode = this.remoteDesktopService.autoClipboard;
++        const current = () => !this.paused && !this.disposed && revision === this.remoteCopyRevision &&
++            this.mayReceive() && (mayWrite?.() ?? true) &&
++            (automaticExpected === undefined || (autoMode && this.remoteDesktopService.autoClipboard &&
++                automaticExpected === this.shared.observed && this.isFocused()));
+         this.shared.writing = true;
+         const writeRevision = ++this.shared.writeRevision;
+         try {
+@@ -341,7 +382,7 @@ export class ClipboardService {
+             let marker: string | undefined;
+             if (typeof data === 'string') {
+                 contents['text/plain'] = data;
+-                await navigator.clipboard.writeText(data);
++                await this.dispatchClipboardWrite(data, current);
+             } else {
+                 const blobs: Record<string, Blob> = {};
+                 for (const item of data.items()) {
+@@ -350,7 +391,7 @@ export class ClipboardService {
+                     contents[mime] = value;
+                     blobs[mime] = new Blob([value], { type: mime });
+                 }
+-                marker = await this.writeClipboardItem(blobs, revision, automaticExpected, mayWrite);
++                marker = await this.writeClipboardItem(blobs, current, automaticExpected);
+             }
+             // Every pane can observe the successful write, even if its source reconnected or was disposed.
+             const entry = marker ? { marker } : { contents };
+@@ -358,7 +399,6 @@ export class ClipboardService {
+             for (const pending of this.shared.pending.values()) {
+                 if (pending.waitingForWrite === writeRevision) {
+                     pending.expected = this.shared.observed;
+-                    pending.waitingForWrite = undefined;
+                 }
+             }
+             if (revision === this.remoteCopyRevision) {
+@@ -366,6 +406,9 @@ export class ClipboardService {
+             }
+         } finally {
+             this.shared.writing = false;
++            for (const pending of this.shared.pending.values()) {
++                if (pending.waitingForWrite === writeRevision) pending.waitingForWrite = undefined;
++            }
+             for (const pane of this.shared.pending.keys()) {
+                 pane.flushFocused();
+             }
+@@ -374,25 +417,22 @@ export class ClipboardService {
+
+     private async writeClipboardItem(
+         blobs: Record<string, Blob>,
+-        revision: number,
++        current: () => boolean,
+         automaticExpected?: DocumentClipboard['observed'],
+-        mayWrite?: () => boolean,
+     ): Promise<string | undefined> {
+         // Chromium rewrites HTML and re-encodes PNG. A private web format survives with the standard formats.
+-        const withMarker = !this.shared.markerRefused && Object.keys(blobs).length > 0 &&
++        const withMarker = !this.nativeClipboard && !this.shared.markerRefused && Object.keys(blobs).length > 0 &&
+             typeof crypto.randomUUID === 'function' && ClipboardItem.supports?.(MARKER_FORMAT);
+         if (withMarker) {
+             const marker = crypto.randomUUID();
+             try {
+                 const item = new ClipboardItem({ ...blobs, [MARKER_FORMAT]: new Blob([marker], { type: MARKER_MIME }) });
+-                await navigator.clipboard.write([item]);
++                await this.dispatchClipboardWrite([item], current);
+                 return marker;
+             } catch (err) {
+                 // A denied write still needs a click. Retry without the optional format only on a format error.
+                 const formatRefused = err instanceof TypeError || (err instanceof DOMException &&
+                     (err.name === 'NotSupportedError' || err.name === 'DataError' || err.message.includes(MARKER_MIME)));
+-                const current = () => !this.paused && !this.disposed && revision === this.remoteCopyRevision &&
+-                    (automaticExpected === undefined || this.isFocused()) && (mayWrite?.() ?? true);
+                 if (!formatRefused || !current()) throw err;
+                 if (automaticExpected !== undefined) {
+                     const writeRevision = this.shared.writeRevision;
+@@ -403,17 +443,32 @@ export class ClipboardService {
+                 if (err.message.includes(MARKER_MIME)) this.shared.markerRefused = true;
+             }
+         }
+-        await navigator.clipboard.write([new ClipboardItem(blobs)]);
++        await this.dispatchClipboardWrite([new ClipboardItem(blobs)], current);
+         if (withMarker) this.shared.markerRefused = true;
+     }
+
++    private async dispatchClipboardWrite(content: string | ClipboardItem[], current: () => boolean): Promise<void> {
++        if (!current()) throw new Error('The remote clipboard copy is no longer allowed.');
++        const clipboard = navigator.clipboard as GuardedClipboard;
++        if (this.nativeClipboard) {
++            if (!clipboard.writeIfCurrent) throw new Error('The native clipboard cannot guard a pending write.');
++            if (!await clipboard.writeIfCurrent(content, current)) {
++                throw new Error('The remote clipboard copy is no longer allowed.');
++            }
++        } else if (typeof content === 'string') {
++            await clipboard.writeText(content);
++        } else {
++            await clipboard.write(content);
++        }
++    }
++
+     // Sends local clipboard's content to the server.
+     // Returns the result of the operation. On failure, it additionally raises an error session event.
+     async sendClipboardData(): Promise<void> {
+-        const generation = this.monitoringGeneration;
+-        this.assertCanSendClipboard(generation);
++        const current = this.localOfferAuthority();
++        this.assertCanSendClipboard(current);
+         if (this.ClipboardApiSupported !== ClipboardApiSupported.Full) {
+-            return await this.ffSendClipboardData(generation);
++            return await this.ffSendClipboardData(current);
+         }
+
+         const value = await navigator.clipboard.read().catch((err) => {
+@@ -448,28 +503,38 @@ export class ClipboardService {
+             }
+         }
+
+-        await this.sendLocalClipboardData(clipboardData, generation);
++        await this.sendLocalClipboardData(clipboardData, current);
+     }
+
+-    private isClipboardReadDenied(): boolean {
+-        return this.readPermission?.state === 'denied';
++    private isClipboardReadBlocked(): boolean {
++        const state = this.readPermission?.state;
++        return state === 'denied' || (this.nativeClipboard && (state === 'prompt' || this.nativeReadQueryFailed));
+     }
+
+-    private assertCanSendClipboard(generation: number): void {
+-        if (this.isClipboardReadDenied()) {
+-            throwIronError('Clipboard read permission is denied.');
++    private localOfferAuthority(): () => boolean {
++        const generation = this.monitoringGeneration;
++        const revision = this.readRevision;
++        return () => !this.disposed && !this.paused && this.maySend() && !this.isClipboardReadBlocked() &&
++            generation === this.monitoringGeneration && revision === this.readRevision;
++    }
++
++    private assertCanSendClipboard(current: () => boolean): void {
++        if (this.isClipboardReadBlocked()) {
++            throwIronError(this.readPermission?.state === 'denied'
++                ? 'Clipboard read permission is denied.'
++                : 'Clipboard read permission is not granted.');
+         }
+-        if (this.paused || this.disposed || generation !== this.monitoringGeneration) {
+-            throwIronError('The clipboard is paused or the session has ended.');
++        if (!current()) {
++            throwIronError('The clipboard offer is no longer allowed.');
+         }
+     }
+
+-    private async sendLocalClipboardData(clipboardData: ClipboardData, generation: number): Promise<void> {
+-        this.assertCanSendClipboard(generation);
++    private async sendLocalClipboardData(clipboardData: ClipboardData, current: () => boolean): Promise<void> {
++        this.assertCanSendClipboard(current);
+         if (!clipboardData.isEmpty()) {
+             this.lastSentClipboardData = clipboardData;
+             this.offeredLatest = true;
+-            await this.remoteDesktopService.onClipboardChanged(clipboardData);
++            await this.remoteDesktopService.onClipboardChanged(clipboardData, current, this.nativeClipboard);
+         }
+     }
+
+@@ -495,7 +560,7 @@ export class ClipboardService {
+         if (expected !== this.shared.observed) return undefined;
+         // An unread clipboard can reuse a comparable entry, but cannot establish a new opaque observation.
+         const unread = expected.entry ?? undefined;
+-        const canRead = () => !this.monitoringSuppressed && this.readPermission?.state !== 'denied' &&
++        const canRead = () => this.maySend() && !this.monitoringSuppressed && !this.isClipboardReadBlocked() &&
+             (!this.resumeOnGrant || this.resumeOnGrant.signal.aborted);
+         if (!canRead()) return unread;
+
+@@ -541,7 +606,7 @@ export class ClipboardService {
+     /** Write the latest automatic copy once its session has the focus and the previous write has settled. */
+     async flushFocused(): Promise<void> {
+         const pending = this.shared.pending.get(this);
+-        if (!pending || pending.checking) return;
++        if (!pending || pending.checking || !this.mayReceive()) return;
+         if (this.shared.writing || !this.isFocused()) {
+             pending.deferred = true;
+             return;
+@@ -568,7 +633,7 @@ export class ClipboardService {
+         try {
+             await this.writeRemoteCopy(pending.data, pending.expected);
+         } catch {
+-            if (revision === this.remoteCopyRevision) this.offerRemoteCopy(pending.data);
++            if (revision === this.remoteCopyRevision && this.mayReceive()) this.offerRemoteCopy(pending.data);
+         }
+     }
+
+@@ -583,14 +648,14 @@ export class ClipboardService {
+             if (this.disposed) {
+                 return;
+             }
+-            if (this.lastSentClipboardData && !this.paused && !this.isClipboardReadDenied()) {
+-                this.offeredLatest = true;
+-                await this.remoteDesktopService.onClipboardChanged(this.lastSentClipboardData);
++            const current = this.localOfferAuthority();
++            if (this.lastSentClipboardData && current()) {
++                await this.sendLocalClipboardData(this.lastSentClipboardData, current);
+             } else {
+                 // Paused: what was last sent is offered again on resuming.
+                 this.withdrawn ||= this.paused && this.lastSentClipboardData !== null;
+                 this.offeredLatest = false;
+-                if (this.isClipboardReadDenied()) this.lastSentObserved = null;
++                if (this.isClipboardReadBlocked()) this.revokeLocalOffer();
+                 await this.remoteDesktopService.onClipboardChangedEmpty();
+             }
+         } catch (err) {
+@@ -604,7 +669,7 @@ export class ClipboardService {
+         this.clearRemoteCopy();
+         this.offeredLatest = false;
+         this.withdrawn = false;
+-        return this.paused || this.disposed;
++        return this.paused || this.disposed || !this.mayReceive();
+     }
+
+     // This callback is required to update client clipboard state when remote side has changed.
+@@ -636,10 +701,10 @@ export class ClipboardService {
+         const writeRevision = this.shared.writeRevision;
+         const previous = this.shared.observed;
+         const revision = this.remoteCopyRevision;
++        const current = this.localOfferAuthority();
+         let stopped = false;
+         try {
+-            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused || this.shared.writing ||
+-                this.isClipboardReadDenied()) {
++            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.shared.writing || !current()) {
+                 return;
+             }
+
+@@ -649,9 +714,9 @@ export class ClipboardService {
+
+             const entry = await readClipboardEntry();
+             // Focus, lifecycle, or a browser write can change while read() or getType() is pending.
+-            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused || !this.isFocused() ||
++            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || !this.isFocused() ||
+                 this.shared.writing || writeRevision !== this.shared.writeRevision || this.shared.observed !== previous ||
+-                revision !== this.remoteCopyRevision || this.isClipboardReadDenied()) return;
++                revision !== this.remoteCopyRevision || !current()) return;
+
+             const unchanged = this.observeClipboard(entry);
+             if (!entry || 'marker' in entry || (unchanged && previous.remote)) {
+@@ -671,13 +736,9 @@ export class ClipboardService {
+                     clipboardData.addBinary(kind, value);
+                 }
+             }
+-            if (!clipboardData.isEmpty()) {
+-                this.lastSentClipboardData = clipboardData;
+-                this.offeredLatest = true;
+-                await this.remoteDesktopService.onClipboardChanged(clipboardData);
+-            }
++            await this.sendLocalClipboardData(clipboardData, current);
+         } catch (err) {
+-            if (!this.isCurrentMonitor(generation) || this.isClipboardReadDenied()) {
++            if (!this.isCurrentMonitor(generation) || this.isClipboardReadBlocked()) {
+                 return;
+             }
+             // Chromium checks the focus again once the permission check completes, and rejects with
+@@ -689,12 +750,12 @@ export class ClipboardService {
+                 if (!this.isCurrentMonitor(generation)) {
+                     return;
+                 }
+-                this.readPermission = permission;
+-                if (permission?.state !== 'granted') {
++                this.observeReadPermission(permission);
++                if (this.readPermission?.state !== 'granted') {
+                     // Reads need a permission or user activation this loop doesn't have: stop until it's granted.
+                     console.warn(`Clipboard monitoring disabled: ${err.message}`);
+-                    if (permission != null) {
+-                        this.resumeMonitoringOnceGranted(permission, generation);
++                    if (this.readPermission) {
++                        this.resumeMonitoringOnceGranted(this.readPermission, generation);
+                     }
+                     stopped = true;
+                     return;
+@@ -714,7 +775,7 @@ export class ClipboardService {
+         } finally {
+             if (!stopped && this.isCurrentMonitor(generation)) {
+                 const permission = this.readPermission;
+-                if (permission?.state === 'denied') {
++                if (permission && this.isClipboardReadBlocked()) {
+                     this.resumeMonitoringOnceGranted(permission, generation);
+                 } else {
+                     this.scheduleOnMonitorClipboardUpdate();
+@@ -723,15 +784,29 @@ export class ClipboardService {
+         }
+     }
+
+-    // `null` where the Permissions API doesn't know `clipboard-read` (e.g. Firefox).
+-    private async queryClipboardReadPermission(): Promise<PermissionStatus | null> {
++    private async queryClipboardReadPermission(): Promise<ClipboardReadQuery> {
+         try {
++            if (!navigator.permissions?.query) return 'unsupported';
+             return await navigator.permissions.query({ name: 'clipboard-read' as PermissionName });
+-        } catch {
+-            return null;
++        } catch (error) {
++            // WebKit rejects an unsupported permission name with TypeError.
++            return error instanceof TypeError ||
++                (error instanceof DOMException && error.name === 'NotSupportedError') ? 'unsupported' : 'failed';
+         }
+     }
+
++    private observeReadPermission(result: ClipboardReadQuery): void {
++        this.permissionListener?.abort();
++        this.nativeReadQueryFailed = result === 'failed';
++        this.readPermission = typeof result === 'string' ? null : result;
++        const revokeIfBlocked = () => {
++            if (this.isClipboardReadBlocked()) this.revokeLocalOffer();
++        };
++        this.permissionListener = new AbortController();
++        this.readPermission?.addEventListener?.('change', revokeIfBlocked, { signal: this.permissionListener.signal });
++        revokeIfBlocked();
++    }
++
+     // Restarts monitoring when the user grants the permission (e.g. in the site settings), without a page reload.
+     private resumeMonitoringOnceGranted(permission: PermissionStatus, generation: number) {
+         this.resumeOnGrant?.abort();
+@@ -785,7 +860,7 @@ export class ClipboardService {
+     //
+     // Sends local clipboard's content to the server.
+     // Returns the result of the operation. On failure, it additionally raises an error session event.
+-    private async ffSendClipboardData(generation: number): Promise<void> {
++    private async ffSendClipboardData(current: () => boolean): Promise<void> {
+         if (this.ClipboardApiSupported !== ClipboardApiSupported.TextOnly) {
+             throwIronError('The browser does not support clipboard read.');
+         }
+@@ -802,6 +877,6 @@ export class ClipboardService {
+         const clipboardData = new this.module.ClipboardData();
+         clipboardData.addText('text/plain', value);
+
+-        await this.sendLocalClipboardData(clipboardData, generation);
++        await this.sendLocalClipboardData(clipboardData, current);
+     }
+ }
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+index a5f8c52..45ae3ab 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+@@ -113,6 +113,15 @@ describe('clipboard lifecycle', () => {
+             },
+             permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+         });
++        Object.defineProperty(navigator.clipboard, 'writeIfCurrent', {
++            configurable: true,
++            value: async (content: string | ClipboardItem[], isCurrent: () => boolean) => {
++                if (!isCurrent()) return false;
++                if (typeof content === 'string') await navigator.clipboard.writeText(content);
++                else await navigator.clipboard.write(content);
++                return true;
++            },
++        });
+     });
+
+     afterEach(() => {
+@@ -1949,6 +1958,121 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+
++    it.each(['prompt', 'failed query'])('does not use the trusted WebKit read fallback for %s', async state => {
++        Object.defineProperty(navigator, 'userAgent', { value: 'AppleWebKit/605.1.15 Safari/605.1.15' });
++        const query = state === 'prompt'
++            ? async () => Object.assign(new EventTarget(), { state })
++            : async () => { throw new DOMException('Query unavailable', 'SecurityError'); };
++        vi.stubGlobal('navigator', { ...navigator, clipboard: navigator.clipboard, permissions: { query } });
++        const { service, clipboard } = await started(undefined, true, true);
++        const sent = vi.spyOn(service, 'onClipboardChanged');
++        localCopy('private local text');
++        await vi.advanceTimersByTimeAsync(100);
++        await expect(clipboard.sendClipboardData()).rejects.toMatchObject({
++            backtrace: expect.any(Function),
++        });
++        expect(reads).not.toHaveBeenCalled();
++        expect(sent).not.toHaveBeenCalled();
++        remoteCopies(service, 'incoming still works');
++        await tick();
++        expect(written).toEqual(['incoming still works']);
++        clipboard.dispose();
++    });
++
++    it('withdraws the offer on denial and requires a fresh read after grant', async () => {
++        const permission = browserClipboardPermission('granted');
++        const { service, clipboard } = await started(undefined, true, true);
++        const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        const empty = vi.spyOn(service, 'onClipboardChangedEmpty').mockResolvedValue();
++        localCopy('offered before revocation');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(sent).toHaveBeenCalledOnce();
++        const oldAuthority = sent.mock.calls[0][1];
++        expect(oldAuthority()).toBe(true);
++        permission.state = 'denied';
++        expect(oldAuthority()).toBe(false);
++        permission.dispatchEvent(new Event('change'));
++        expect(empty).toHaveBeenCalledOnce();
++
++        permission.state = 'granted';
++        permission.dispatchEvent(new Event('change'));
++        expect(oldAuthority()).toBe(false);
++        expect(sent).toHaveBeenCalledOnce();
++        localCopy('fresh after grant');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(sent).toHaveBeenCalledTimes(2);
++        expect(sent.mock.calls[1][1]()).toBe(true);
++        clipboard.setClipboardAccess(() => false, () => true);
++        expect(sent.mock.calls[1][1]()).toBe(false);
++        expect(empty).toHaveBeenCalledTimes(2);
++        clipboard.dispose();
++    });
++
++    it('revokes a browser offer without replacing an active file upload format list', async () => {
++        const permission = browserClipboardPermission('granted');
++        const { service, clipboard } = await started(undefined, true, true);
++        const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        const empty = vi.spyOn(service, 'onClipboardChangedEmpty').mockResolvedValue();
++        localCopy('local text before upload');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(sent).toHaveBeenCalledOnce();
++        const authority = sent.mock.calls[0][1];
++
++        clipboard.suppressMonitoring();
++        permission.state = 'denied';
++        permission.dispatchEvent(new Event('change'));
++        expect(authority()).toBe(false);
++        expect(empty).not.toHaveBeenCalled();
++        clipboard.dispose();
++    });
++
++    it.each(['disconnect', 'new copy', 'receive off'])('revokes a native manual write held through serialization after %s', async interruption => {
++        const { service, clipboard } = await started(undefined, false, true);
++        let receiving = true;
++        clipboard.setClipboardAccess(() => false, () => receiving);
++        const held = gate();
++        const serializing = gate();
++        const startedSerializing = gate();
++        const guarded = vi.fn(async (items: ClipboardItem[], current: () => boolean) => {
++            await held.wait;
++            startedSerializing.release();
++            await serializing.wait;
++            if (!current()) return false;
++            await navigator.clipboard.write(items);
++            return true;
++        });
++        Object.defineProperty(navigator.clipboard, 'writeIfCurrent', { value: guarded });
++        remoteCopies(service, 'stale private copy');
++        const pending = clipboard.saveRemoteClipboardData();
++        const withdrawn = expect(pending).rejects.toMatchObject({ backtrace: expect.any(Function) });
++        expect(guarded).toHaveBeenCalledOnce();
++        expect(written).toEqual([]);
++        held.release();
++        await startedSerializing.wait;
++        if (interruption === 'disconnect') service.shutdown();
++        if (interruption === 'new copy') remoteCopies(service, 'replacement copy');
++        if (interruption === 'receive off') receiving = false;
++        serializing.release();
++        await withdrawn;
++        expect(written).toEqual([]);
++        if (interruption === 'new copy') {
++            await clipboard.saveRemoteClipboardData();
++            expect(written).toEqual(['replacement copy']);
++        }
++        expect(reads).not.toHaveBeenCalled();
++        clipboard.dispose();
++    });
++
++    it('keeps a manual copy pending when the trusted bridge lacks guarded writes', async () => {
++        const { service, clipboard } = await started(undefined, false, true);
++        Reflect.deleteProperty(navigator.clipboard, 'writeIfCurrent');
++        remoteCopies(service, 'pending without a guarded bridge');
++        await expect(clipboard.saveRemoteClipboardData()).rejects.toMatchObject({ backtrace: expect.any(Function) });
++        expect(clipboard.hasRemoteClipboardData()).toBe(true);
++        expect(written).toEqual([]);
++        clipboard.dispose();
++    });
++
+     it('only the focused session reads the local clipboard', async () => {
+         const [first, second] = [sessionElement(), sessionElement()];
+         const one = await started(first);
+diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+index 11ad51e..f1e2e3e 100644
+--- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
++++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -348,18 +348,27 @@ export class RemoteDesktopService {
+
+     /// Triggered by the browser when local clipboard is updated. Clipboard backend should
+     /// cache the content and send it to the server when it is requested.
+-    onClipboardChanged(data: ClipboardData): Promise<void> {
+-        const onClipboardChangedPromise = async () => {
+-            await this.session?.onClipboardPaste(data);
+-        };
+-        return onClipboardChangedPromise();
++    async onClipboardChanged(data: ClipboardData, isCurrent: () => boolean, requireGuard: boolean): Promise<void> {
++        const session = this.session;
++        if (!session || !isCurrent()) return;
++        if (session.offerClipboard) {
++            session.offerClipboard(data, () => this.session === session && isCurrent());
++        } else if (requireGuard) {
++            throw new Error('This clipboard backend cannot guard local offers.');
++        } else {
++            await session.onClipboardPaste(data);
++        }
+     }
+
+-    onClipboardChangedEmpty(): Promise<void> {
+-        const onClipboardChangedPromise = async () => {
+-            await this.session?.onClipboardPaste(new this.module.ClipboardData());
+-        };
+-        return onClipboardChangedPromise();
++    async onClipboardChangedEmpty(): Promise<void> {
++        const session = this.session;
++        if (!session) return;
++        const empty = new this.module.ClipboardData();
++        if (session.offerClipboard) {
++            session.offerClipboard(empty, () => this.session === session);
++        } else {
++            await session.onClipboardPaste(empty);
++        }
+     }
+
+     setKeyboardUnicodeMode(use_unicode: boolean) {

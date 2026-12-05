@@ -9,12 +9,9 @@ import { desktopPolicy, scalarObservation } from './desktopPolicy'
  * - Off: the component's clipboard turned off, so IronRDP leaves the clipboard channel out of the connection (it
  *   attaches CLIPRDR only with the clipboard callbacks the component hands it). Nothing goes either way, files
  *   included, and this computer's clipboard isn't read.
- * - Only from the remote desktop: the reading stopped through the hook the component composes into the file transfer
- *   provider (`onUploadStarted`, which it has to keep the reading from overwriting a paste of files), with the
- *   matching `onUploadFinished` held back so that nothing starts it again. A server connected this way only ever
- *   gets an empty clipboard from this side (one narrowed to it while connected gets that in full from its next
- *   connection: see RemoteDesktopService.applyClipboard); the plugin's own sending (paste to all, files) checks the
- *   ways as well.
+ * - Only from the remote desktop: the component withdraws any local offer and stops reading. The file transfer
+ *   provider's `onUploadFinished` hook cannot restart monitoring. Paste to all and file transfers check the same
+ *   directions before sending.
  * The other way only, from this computer to the remote desktop, isn't offered.
  */
 
@@ -65,6 +62,7 @@ export interface ClipboardComponent {
     onClipboardRemoteUpdateCallback? (callback: () => void): void
     hasRemoteClipboardData? (): boolean
     saveRemoteClipboardData? (mayWrite: () => boolean): Promise<void>
+    setClipboardAccess? (maySend: () => boolean, mayReceive: () => boolean): void
     enableFileTransfer (provider: ClipboardProvider): unknown
     setEnableClipboard (enable: boolean): void
 }
@@ -116,9 +114,16 @@ export function setUpClipboard (
             resume?.call(provider)
         }
     }
-    const stopSending = () => stop?.call(provider)
+    const maySend = () => plan.mode === 'both' && sending()
+    const mayReceive = () => plan.mode !== 'off' && (recovery?.receiving() ?? true)
+    const stopSending = () => {
+        ui.setClipboardAccess?.(() => false, mayReceive)
+        stop?.call(provider)
+    }
     if (plan.stop) {
         stopSending()
+    } else {
+        ui.setClipboardAccess?.(maySend, mayReceive)
     }
     if (plan.disable) {
         ui.setEnableClipboard(false)

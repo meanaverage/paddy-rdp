@@ -25,4 +25,9 @@ jobs:
           node-version: '24'
       - run: node scripts/check-rdp-assets.mjs
       - run: node --test scripts/ironrdp.test.mjs
+      - name: Check native clipboard opt-in on the component connection path
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rdp-connection-test" --no-audit --no-fund --no-package-lock esbuild@0.25.12
+          PADDY_RDP_ESBUILD="$RUNNER_TEMP/rdp-connection-test/node_modules/esbuild" node --test scripts/rdp-connection.test.mjs
       - run: node scripts/check-sdk.mjs

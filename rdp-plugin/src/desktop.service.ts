@@ -4364,7 +4364,7 @@ export class RemoteDesktopService {
             const ui = session.ui
             const current = () => alive() && session.ui === ui
             const clipboard = setUpClipboard(ui, session.files.provider, this.settingsFor(session).clipboard,
-                () => this.clipboardWaysOf(session).toRemote, {
+                () => current() && this.clipboardWaysOf(session).toRemote, {
                     receiving: () => current() && this.clipboardWaysOf(session).fromRemote,
                     offer: (message, copy) => session.offerClipboardCopy(message, copy),
                     clear: () => { if (current()) { session.clearClipboardNotice() } },

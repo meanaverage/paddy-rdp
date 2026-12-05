@@ -49,10 +49,18 @@ f2c2f9cfa68a363f39367165c3a5aff170f72d0e4f0bd8a8840378119d1b960e  ironrdp/patche
 e042336d0280c73e4e6b1f221c9f39d3b1d5595f3c14d6ceaf756db149a2fdd1  ironrdp/patches/0074-fix-dvc-bound-active-client-channels.patch
 38d54f82fed38cc3bb70369e7f8968416945555932dcd8a4e25a8cfc163b4f3a  ironrdp/patches/0075-fix-web-scope-clipboard-permission-changes-to-the-session.patch
 90d23b56e1a639e67aa98faefa139df3a035c18f001de5e8dc6f1db1d27917af  ironrdp/patches/0080-fix-web-coordinate-remote-clipboard-writes-across-panes.patch
+# Paddy applies these patches after the release patch series.
+7ee7b95291238597bb05c9741080931d878771678879519b632e362f578c01c0  ironrdp/native-clipboard.patch
+c72f9e077e7ae19ed4bbcfc227d67a757465a6ce3b2287d5a89e55ad6e431f6a  ironrdp/permission-and-recovery.patch
+d788d63e70ae4558cc1d1c2a3738d492219b79b8dffce31b3bb50d136a85dacc  ironrdp/guarded-clipboard.patch
+# Unmodified Tabby RDP v0.7.0 asset SHA-256 values:
+# iron-remote-desktop.js: 2be4c5adc5743a75498980816f9f33d1c1ba6dce4c3f32f157621eeb50620712
+# iron-remote-desktop-rdp.js: 24b91410116d19001b7617335987eb2ba98c69c38f81d409a13b933e8e85396b
+# ironrdp_web_bg.wasm: 404c4a55e2d420a29672d89ff6276429ecb30418b9f1bee335ae0b1c6ceeee0c
+# ironrdp-factory.js: ac4c78ee888d9e868d4492ba8d4c26d8492b8241f331ccf80348f7c35bac5105
+# Assets shipped by Paddy:
 e34909865f8cf7f11268c65a18b47dde30067a1afb73560798e1371f30a5fe76  vendor/IRONRDP-LICENSE
-24b91410116d19001b7617335987eb2ba98c69c38f81d409a13b933e8e85396b  vendor/iron-remote-desktop-rdp.js
-# The web component is rebuilt with the Paddy patches in ../ironrdp.
-# The unmodified v0.7.0 web component SHA-256 is 2be4c5adc5743a75498980816f9f33d1c1ba6dce4c3f32f157621eeb50620712.
-398af951c523b0fcd4d56961908d904b8f8d67656a17693013cf10ade7c004f8  vendor/iron-remote-desktop.js
-404c4a55e2d420a29672d89ff6276429ecb30418b9f1bee335ae0b1c6ceeee0c  vendor/ironrdp_web_bg.wasm
-ac4c78ee888d9e868d4492ba8d4c26d8492b8241f331ccf80348f7c35bac5105  vendor/ironrdp-factory.js
+fbe0f4244ec80aa6aa6649f05b220de545a82a8c6455942c3d82946b4eee71c7  vendor/iron-remote-desktop-rdp.js
+c7058825369e50867a63f7b8e58d979edf1e4f5e82d5a26c6d222202e900735d  vendor/iron-remote-desktop.js
+8fcbd07eb036b48fe3d993731dfb4c10ac89c7e879f5c48fb6d9751950defc07  vendor/ironrdp_web_bg.wasm
+89483eb7a4fc806b6291201d0104b3af8e45e8e94b201b2ffaf322c46e5f3636  vendor/ironrdp-factory.js

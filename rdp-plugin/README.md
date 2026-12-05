@@ -10,36 +10,32 @@ Create a **Remote desktop (RDP)** profile in Settings → Profiles & connections
 
 The pinned source release is [Tabby RDP v0.7.0](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94). It bundles the IronRDP web component 0.12.0 and RDP backend 0.8.0, built from [IronRDP commit `475e5d53`](https://github.com/Devolutions/IronRDP/commit/475e5d534f0afa080e51b940caf3d7c1f9d6ec6c) with the [release patch series](https://github.com/meanaverage/tabby-rdp/tree/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/ironrdp).
 
-The RDP backend, factory, Wasm and IronRDP MIT notice are the exact release assets. Paddy rebuilds the 0.12.0 web component with [the native clipboard patch](ironrdp/native-clipboard.patch). The element can use text, HTML and PNG with Paddy's clipboard bridge when WebKit lacks the browser's clipboard permission query. The bridge decides whether each read or write succeeds. The [permission and recovery patch](ironrdp/permission-and-recovery.patch) checks reported read denial before reading and again before sending. When a remote copy is waiting for a manual write, choose **Copy from remote desktop** in the pane menu or the clipboard notice.
+Paddy builds the web component, RDP backend, factory and Wasm with the local patches listed in [the checksum manifest](vendor/SHA256SUMS). The manifest also records the release asset digests and the exact toolchain. The IronRDP MIT notice is the release asset.
 
-`vendor/SHA256SUMS` records both the release web component digest and the shipped digest. The IronRDP source patch entries identify the external build inputs. Run `node scripts/check-rdp-assets.mjs` and `node --test scripts/ironrdp.test.mjs` from the component repository root to verify the packaged assets and the backend ABI.
+The Web backend's synchronous `Session.offerClipboard(data, isCurrent)` binds local text, HTML and PNG to their session's send authority. Revocation withdraws those formats, and a queued reply that loses authority before WebSocket dispatch becomes an empty CLIPRDR failure response. A new grant requires a fresh eligible read. In trusted Paddy WebKit, the native clipboard can supply rich formats when the permission query is unsupported. Reported denial or a prompt does not authorize a native read.
 
-This update is scoped to IronRDP. FreeRDP Wasm, Electron's Go proxy, remote agents, client-selection settings and diagnostics that depend on Electron's transport are outside this update.
+Incoming clipboard data is independent of local read permission. Paddy's private `navigator.clipboard.writeIfCurrent(content, isCurrent)` preloader method checks the copy attempt after queueing and serialization, immediately before the host write dispatch. When an incoming copy is pending, use **Copy from remote desktop** in the pane menu or clipboard notice. A trusted native write requires the guarded bridge.
 
-### Rebuild the web component
+### Rebuild the IronRDP assets
 
-From the component repository root, use Node.js 22.23.5 and a scratch directory with fresh checkouts of the two pinned repositories.
+From the component root, use Node.js 22.23.5 on Apple Silicon and the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
 
 ```sh
 paddy_rdp="$(pwd)"
 rdp_build=$(mktemp -d)
-cd "$rdp_build"
-git clone https://github.com/meanaverage/tabby-rdp.git
-git -C tabby-rdp checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
-git clone https://github.com/Devolutions/IronRDP.git
-git -C IronRDP checkout --detach 475e5d534f0afa080e51b940caf3d7c1f9d6ec6c
-for patch in "$rdp_build"/tabby-rdp/ironrdp/patches/*.patch; do
-    git -C IronRDP apply --whitespace=nowarn "$patch" || exit
+git clone https://github.com/meanaverage/tabby-rdp.git "$rdp_build/tabby-rdp"
+cd "$rdp_build/tabby-rdp"
+git checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
+cp "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch" ironrdp/patches/0100-paddy-native-clipboard.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch" ironrdp/patches/0101-paddy-permission-and-recovery.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/guarded-clipboard.patch" ironrdp/patches/0102-paddy-guarded-clipboard.patch
+sh scripts/build-ironrdp.sh
+for file in iron-remote-desktop.js iron-remote-desktop-rdp.js ironrdp-factory.js ironrdp_web_bg.wasm; do
+    cmp "vendor/$file" "$paddy_rdp/rdp-plugin/vendor/$file" || exit
 done
-git -C IronRDP apply "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch"
-git -C IronRDP apply "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch"
-cd IronRDP/web-client/iron-remote-desktop
-npm ci --no-audit --no-fund
-npm run check
-npm test
-npm run build -- --mode tabby
-cmp dist/iron-remote-desktop.js "$paddy_rdp/rdp-plugin/vendor/iron-remote-desktop.js"
 ```
+
+Run `node scripts/check-rdp-assets.mjs` and `node --test scripts/ironrdp.test.mjs` from the component root. The patched web component's `npm test` covers permission changes and clipboard lifecycle. The patched `ironrdp-web` crate's Wasm tests exercise format requests and the writer boundary.
 
 ## Host-specific changes
 

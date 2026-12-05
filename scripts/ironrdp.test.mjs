@@ -18,6 +18,7 @@ test('the bundled IronRDP engine initializes independent connection backends', a
     try {
         assert.notEqual(left.Backend.ClipboardData, right.Backend.ClipboardData)
         assert.notEqual(left.runtime.memory, right.runtime.memory)
+        assert.ok(WebAssembly.Module.exports(module).some(({ name, kind }) => name === 'session_offerClipboard' && kind === 'function'))
         const rightSize = right.runtime.memory.buffer.byteLength
         left.runtime.memory.grow(1)
         assert.equal(right.runtime.memory.buffer.byteLength, rightSize)
