@@ -25,6 +25,8 @@ pub(super) struct DesktopTls {
     verify: Box<dyn FnOnce(PeerEvidence) -> Result<ServerCertVerified, rustls::Error> + Send>,
     verification_slots: &'static Semaphore,
     handshake_timeout: Duration,
+    #[cfg(test)]
+    handshake_race: Option<tests::HandshakeRace>,
 }
 
 // Bound concurrent platform calls across attempts, including work that outlives its stream.
@@ -46,6 +48,8 @@ impl DesktopTls {
             verify: Box::new(move |evidence| evidence.verify_with(&build()?)),
             verification_slots: &PLATFORM_VERIFICATION_SLOTS,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            #[cfg(test)]
+            handshake_race: None,
         }
     }
 
@@ -64,6 +68,10 @@ impl DesktopTls {
         .await
         .map_err(|error| Error::Tls(error.to_string()))?
         .map_err(|error| Error::Tls(error.to_string()))?;
+        #[cfg(test)]
+        if let Some(race) = self.handshake_race {
+            race.wait_after_verification().await;
+        }
         Ok(())
     }
 }
@@ -175,9 +183,17 @@ impl Attempt {
     ) -> Result<(), Error> {
         let generation = self.registration.0.generation.clone();
         self.run(peer, |route| async move {
+            let deadline = tokio::time::sleep(tls.handshake_timeout);
+            #[cfg(test)]
+            let deadline = tests::handshake_deadline(
+                deadline,
+                tls.handshake_race
+                    .as_ref()
+                    .map(|race| race.deadline.clone()),
+            );
             let (stream, x224_confirm) = tokio::select! {
                 biased;
-                _ = tokio::time::sleep(tls.handshake_timeout) => return Err(Error::HandshakeTimedOut),
+                _ = deadline => return Err(Error::HandshakeTimedOut),
                 result = route.connect_tls(tls) => result?,
             };
             let leaf = stream

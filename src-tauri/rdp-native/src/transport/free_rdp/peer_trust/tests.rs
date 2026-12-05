@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::future::{ready, Future};
+use std::future::{poll_fn, ready, Future};
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::thread;
 
@@ -10,7 +11,7 @@ use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
 use tokio::io::{duplex, AsyncReadExt, DuplexStream};
 use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 
 use super::*;
@@ -234,6 +235,7 @@ fn fixture_peer_with(
                 verify: Box::new(move |evidence| evidence.verify_with(&ca)),
                 verification_slots: &FIXTURE_VERIFICATION_SLOTS,
                 handshake_timeout: HANDSHAKE_TIMEOUT,
+                handshake_race: None,
             },
             expected_key,
             expected_fingerprint,
@@ -1010,33 +1012,75 @@ async fn handshake_deadline_closes_the_tls_stream_while_ca_work_is_held() {
     running.assert_no_policy_or_handoff();
 }
 
+#[derive(Clone)]
+pub(super) struct ControlledDeadline(Arc<Mutex<Pin<Box<Sleep>>>>);
+
+impl ControlledDeadline {
+    async fn wait(&self) {
+        poll_fn(|cx| self.0.lock().unwrap().as_mut().poll(cx)).await;
+    }
+}
+
+pub(super) async fn handshake_deadline(deadline: Sleep, controlled: Option<ControlledDeadline>) {
+    match controlled {
+        Some(deadline) => deadline.wait().await,
+        None => deadline.await,
+    }
+}
+
+pub(super) struct HandshakeRace {
+    pub(super) deadline: ControlledDeadline,
+    joined: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+impl HandshakeRace {
+    pub(super) async fn wait_after_verification(self) {
+        self.joined.send(()).unwrap();
+        self.resume.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn expired_handshake_deadline_wins_over_a_ready_ca_result() {
-    let proxies = Proxies::default();
-    let (raw, mut fixture) = fixture();
-    let deadline = Duration::from_millis(300);
-    fixture.client.handshake_timeout = deadline;
-    let mut held = HeldVerification::install(&mut fixture.client);
-    let (attempt, peer) = admit(&proxies, raw, NAME);
-    let server = tokio::spawn(serve(fixture.remote, fixture.acceptor, HYBRID, 0x31));
-    let mut driver = std::pin::pin!(attempt.run_tls(
-        peer,
-        fixture.client,
-        |_| panic!("late CA success reached desktop policy"),
-        async |_| panic!("late CA success entered CredSSP"),
-    ));
-    let _ = soon(async {
-        tokio::select! {
-            started = &mut held.entered => started.unwrap(),
-            result = &mut driver => panic!("driver settled before verification began: {result:?}"),
-        }
-    })
-    .await;
-    held.release().await;
-    // Leave the attempt unpolled until both the verification and timer have completed.
-    tokio::time::sleep(deadline + Duration::from_millis(20)).await;
-    assert_eq!(soon(driver).await, Err(Error::HandshakeTimedOut));
-    assert_eq!(soon(server).await.unwrap(), b"");
+    // An unbiased select can still choose the deadline first. Use fresh ties to exercise its order.
+    for _ in 0..32 {
+        let proxies = Proxies::default();
+        let (raw, mut fixture) = fixture();
+        let timer = Box::pin(tokio::time::sleep(Duration::from_secs(60)));
+        let deadline = ControlledDeadline(Arc::new(Mutex::new(timer)));
+        let (joined, verified) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        fixture.client.handshake_race = Some(HandshakeRace {
+            deadline: deadline.clone(),
+            joined,
+            resume,
+        });
+        let (attempt, peer) = admit(&proxies, raw, NAME);
+        let server = tokio::spawn(serve(fixture.remote, fixture.acceptor, HYBRID, 0x31));
+        let mut driver = std::pin::pin!(attempt.run_tls(
+            peer,
+            fixture.client,
+            |_| panic!("late CA success reached desktop policy"),
+            async |_| panic!("late CA success entered CredSSP"),
+        ));
+        soon(async {
+            tokio::select! {
+                verified = verified => verified.unwrap(),
+                result = &mut driver => panic!("driver settled before successful verification: {result:?}"),
+            }
+        })
+        .await;
+        assert!(!server.is_finished(), "verified stream must still be open");
+
+        // The blocking verifier has joined. Let the real timer expire while the driver is parked,
+        // then release the verified result so both branches can finish on the next driver poll.
+        deadline.0.lock().unwrap().as_mut().reset(Instant::now());
+        soon(deadline.wait()).await;
+        release.send(()).unwrap();
+        assert_eq!(soon(driver).await, Err(Error::HandshakeTimedOut));
+        assert_eq!(soon(server).await.unwrap(), b"");
+    }
 }
 
 #[tokio::test]
