@@ -1,0 +1,12 @@
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -22,3 +22,7 @@
+-add_executable(tabby-freerdp main.c)
++add_executable(tabby-freerdp paddy-credential-deferred-v1.c)
++target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/libfreerdp)
++target_link_options(tabby-freerdp PRIVATE
++    "-Wl,--wrap=freerdp_settings_set_string" "-Wl,--wrap=socket"
++    "-Wl,--wrap=transport_get_public_key")
+ if(FREERDP_SOURCE_DIR)
+     target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/include

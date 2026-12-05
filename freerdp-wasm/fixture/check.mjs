@@ -3,9 +3,13 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readFixtureArtifacts } from '../credential-deferred-v1/artifacts.mjs'
+import { cases } from '../credential-deferred-v1/qualification.mjs'
 
-const [artifacts, launcher, mode] = process.argv.slice(2)
-if (mode && mode !== '--bounded') throw new Error(`Unknown fixture mode: ${mode}`)
+const [artifacts, launcher, mode, ...extra] = process.argv.slice(2)
+const deferred = mode === '--credential-deferred-v1'
+if (extra.length) throw new Error('Use at most one FreeRDP fixture mode')
+if (mode && mode !== '--bounded' && !deferred) throw new Error(`Unknown fixture mode: ${mode}`)
 const bounded = mode === '--bounded'
 if (!artifacts || !launcher || !process.env.TABBI_DEBUG_PORT || !process.env.TABBI_DATA_DIR) {
     throw new Error('Run under the guarded copy launcher with arguments for the artifact directory and check-copy.mjs')
@@ -16,15 +20,25 @@ const headers = {
     'Cross-Origin-Embedder-Policy': 'require-corp',
     'Cross-Origin-Resource-Policy': 'same-origin',
     'Cache-Control': 'no-store',
-    ...bounded ? { 'Content-Security-Policy': "connect-src 'self'" } : {},
+    ...bounded || deferred ? { 'Content-Security-Policy': "connect-src 'self'" } : {},
 }
+const deferredAssets = deferred ? await readFixtureArtifacts(artifacts) : undefined
+const page = deferred ? '/credential-deferred-v1/page.mjs' : bounded ? '/bounded.js' : '/page.js'
 const assets = new Map([
-    ['/', ['text/html; charset=utf-8', `<!doctype html><title>FreeRDP worker check</title><script type="module" src="${bounded ? '/bounded.js' : '/page.js'}"></script>`]],
+    ['/', ['text/html; charset=utf-8', `<!doctype html><title>FreeRDP worker check</title><script type="module" src="${page}"></script>`]],
     ['/page.js', ['text/javascript', await readFile(new URL('page.js', import.meta.url))]],
     ['/worker.js', ['text/javascript', await readFile(new URL('worker.js', import.meta.url))]],
-    ['/tabby-freerdp.js', ['text/javascript', await readFile(join(artifacts, 'tabby-freerdp.js'))]],
-    ['/tabby-freerdp.wasm', ['application/wasm', await readFile(join(artifacts, 'tabby-freerdp.wasm'))]],
+    ['/tabby-freerdp.js', ['text/javascript', deferredAssets?.get('tabby-freerdp.js') ?? await readFile(join(artifacts, 'tabby-freerdp.js'))]],
+    ['/tabby-freerdp.wasm', ['application/wasm', deferredAssets?.get('tabby-freerdp.wasm') ?? await readFile(join(artifacts, 'tabby-freerdp.wasm'))]],
 ])
+if (deferred) {
+    assets.set('/worker.js?credential-deferred-v1', assets.get('/worker.js'))
+    assets.set('/fixture/session.mjs', ['text/javascript', await readFile(new URL('session.mjs', import.meta.url))])
+    for (const path of ['page.mjs', 'qualification.mjs']) {
+        assets.set(`/credential-deferred-v1/${path}`,
+            ['text/javascript', await readFile(new URL(`../credential-deferred-v1/${path}`, import.meta.url))])
+    }
+}
 if (bounded) {
     assets.set('/worker.js?bounded', assets.get('/worker.js'))
     assets.set('/bounded.js', ['text/javascript', await readFile(new URL('bounded.js', import.meta.url))])
@@ -59,11 +73,14 @@ let timer
 try {
     await evaluate(copy, `const pane = await window.browserPanes.open(${JSON.stringify(url)}); return pane?.browserId ?? null`)
     const result = await Promise.race([report.promise, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('No FreeRDP worker report')), 20_000)
+        timer = setTimeout(() => reject(new Error('No FreeRDP worker report')), deferred ? 60_000 : 20_000)
     })])
     console.log(JSON.stringify(result, null, 2))
     equal(result.error, undefined)
-    if (bounded) {
+    if (deferred) {
+        deepStrictEqual(result, { isolated: true, secure: true, passed: [...cases.keys()] })
+        console.log('FreeRDP credential-deferred Worker passed every synthetic attempt')
+    } else if (bounded) {
         const { detachMilliseconds, inputWoken, ...observed } = result
         ok(Number.isSafeInteger(detachMilliseconds) && detachMilliseconds >= 0, 'expected measured cooperative teardown latency')
         ok(Number.isSafeInteger(inputWoken) && inputWoken > 0, 'detach must wake a parked input waiter')
