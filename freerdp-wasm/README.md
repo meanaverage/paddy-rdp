@@ -84,3 +84,30 @@ with 128 MiB of initial shared Wasm memory, a 1 GiB configured maximum and two
 1 MiB IPC rings. The local check covers initialization, input acknowledgement
 and cleanup in macOS WKWebView. RDP connections and other platforms require
 separate checks.
+
+### Bounded session check
+
+Use the same guarded command with `--bounded` after the launcher path. This mode
+holds the release reader until the input ring is full, sends the last five
+bytes as the reader returns capacity, and closes both rings while the reader
+waits for another command. It never submits a start command, credentials or a
+destination. Success means the release consumes all 1,048,581 bytes, emits no
+output, cooperatively exits and requests termination of the 16 pool workers.
+The fixture also terminates its outer worker.
+
+A synthetic producer exercises output credit separately. It fills the real
+output ring across cursor wrap, stalls until its first 64 KiB slab is accepted
+and keeps a second slab outstanding across detach. The successor gets its own
+bytes and rejects the retired credit. No native server output is involved in
+this part of the check.
+
+`fixture/session.mjs` uses one authoritative generation and at most one
+64 KiB slab in flight per direction in addition to the two 1 MiB rings.
+`Atomics.waitAsync` arms waits on the peer's cursors. Publishing a cursor or
+closing the rings wakes the corresponding waiters without polling. Run the
+portable cursor, generation and credit checks with
+`node --test freerdp-wasm/fixture/session.test.mjs`.
+
+The check covers IPC backpressure and cooperative teardown in the isolated
+macOS WebKit fixture. Live RDP negotiation, native ownership, certificate
+decisions, transport backpressure and memory growth require separate checks.

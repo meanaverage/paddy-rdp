@@ -23,5 +23,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - run: node --test freerdp-wasm/fixture/session.test.mjs
       - run: node scripts/check-rdp-assets.mjs
       - run: node scripts/check-sdk.mjs

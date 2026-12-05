@@ -1,10 +1,12 @@
-import { deepStrictEqual, equal } from 'node:assert/strict'
+import { deepStrictEqual, equal, ok } from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [artifacts, launcher] = process.argv.slice(2)
+const [artifacts, launcher, mode] = process.argv.slice(2)
+if (mode && mode !== '--bounded') throw new Error(`Unknown fixture mode: ${mode}`)
+const bounded = mode === '--bounded'
 if (!artifacts || !launcher || !process.env.TABBI_DEBUG_PORT || !process.env.TABBI_DATA_DIR) {
     throw new Error('Run under the guarded copy launcher with arguments for the artifact directory and check-copy.mjs')
 }
@@ -14,14 +16,20 @@ const headers = {
     'Cross-Origin-Embedder-Policy': 'require-corp',
     'Cross-Origin-Resource-Policy': 'same-origin',
     'Cache-Control': 'no-store',
+    ...bounded ? { 'Content-Security-Policy': "connect-src 'self'" } : {},
 }
 const assets = new Map([
-    ['/', ['text/html; charset=utf-8', '<!doctype html><title>FreeRDP worker check</title><script type="module" src="/page.js"></script>']],
+    ['/', ['text/html; charset=utf-8', `<!doctype html><title>FreeRDP worker check</title><script type="module" src="${bounded ? '/bounded.js' : '/page.js'}"></script>`]],
     ['/page.js', ['text/javascript', await readFile(new URL('page.js', import.meta.url))]],
     ['/worker.js', ['text/javascript', await readFile(new URL('worker.js', import.meta.url))]],
     ['/tabby-freerdp.js', ['text/javascript', await readFile(join(artifacts, 'tabby-freerdp.js'))]],
     ['/tabby-freerdp.wasm', ['application/wasm', await readFile(join(artifacts, 'tabby-freerdp.wasm'))]],
 ])
+if (bounded) {
+    assets.set('/worker.js?bounded', assets.get('/worker.js'))
+    assets.set('/bounded.js', ['text/javascript', await readFile(new URL('bounded.js', import.meta.url))])
+    assets.set('/session.mjs', ['text/javascript', await readFile(new URL('session.mjs', import.meta.url))])
+}
 const report = Promise.withResolvers()
 const server = createServer((request, response) => {
     if (request.method === 'POST' && request.url === '/result') {
@@ -55,21 +63,42 @@ try {
     })])
     console.log(JSON.stringify(result, null, 2))
     equal(result.error, undefined)
-    equal(result.crossOriginIsolated, true)
-    equal(result.secureContext, true)
-    deepStrictEqual(result.ready, {
-        sharedMemory: true,
-        bytes: 134_217_728,
-        distinctRings: true,
-        created: 16,
-        active: 16,
-        input: [0, 0, 0],
-        output: [0, 0, 0],
-    })
-    deepStrictEqual(result.input, [8, 8, 0])
-    deepStrictEqual(result.output, [0, 0, 0])
-    deepStrictEqual(result.exit, { type: 'exit', code: 2, created: 16, active: 0 })
-    console.log('FreeRDP initialized, consumed the bounded IPC frame, and requested termination of all pthread workers')
+    if (bounded) {
+        const { detachMilliseconds, ...observed } = result
+        ok(Number.isSafeInteger(detachMilliseconds) && detachMilliseconds >= 0, 'expected measured cooperative teardown latency')
+        deepStrictEqual(observed, {
+            isolated: true,
+            secure: true,
+            memory: 134_217_728,
+            workers: [16, 16],
+            releaseRead: [1_048_581, 1_048_581, 0],
+            releaseOutputBytes: 0,
+            syntheticOutputBytes: 1_114_112,
+            accepted: 65_536,
+            blockedCredit: true,
+            detachedInput: [1_048_581, 1_048_581, 1],
+            detachedOutput: [65_528, 1_114_104, 1],
+            exit: { type: 'exit', code: 2, created: 16, active: 0 },
+            successor: [0x53, 0x54],
+        })
+        console.log('FreeRDP consumed the complete pre-start command and cooperatively exited. Synthetic output respected pressure, credit and generation.')
+    } else {
+        equal(result.crossOriginIsolated, true)
+        equal(result.secureContext, true)
+        deepStrictEqual(result.ready, {
+            sharedMemory: true,
+            bytes: 134_217_728,
+            distinctRings: true,
+            created: 16,
+            active: 16,
+            input: [0, 0, 0],
+            output: [0, 0, 0],
+        })
+        deepStrictEqual(result.input, [8, 8, 0])
+        deepStrictEqual(result.output, [0, 0, 0])
+        deepStrictEqual(result.exit, { type: 'exit', code: 2, created: 16, active: 0 })
+        console.log('FreeRDP initialized, consumed the bounded IPC frame, and requested termination of all pthread workers')
+    }
 } finally {
     clearTimeout(timer)
     server.closeAllConnections()
