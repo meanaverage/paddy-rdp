@@ -227,3 +227,65 @@ node scripts/check-copy.mjs run "$bundle" -- \
     node "$component/freerdp-wasm/fixture/check.mjs" \
     "$PADDY_DEFERRED_ARTIFACTS" "$PWD/scripts/check-copy.mjs" --credential-deferred-v1
 ```
+
+## Native stream worker v1
+
+Build with `--native-stream-v1` for the synthetic native continuation. The
+build has its own entry point and manifest. Paddy's normal engine selection
+continues to choose IronRDP.
+
+The native attempt performs X.224, verifies the desktop TLS signature and
+strict CA/name, and requests the trusted owner's one-shot policy decision for
+the captured profile and credential scope. After approval it writes the v1
+start, acceptance and credential grant to the worker endpoint. They share one
+binding consisting of a version byte and a 16-byte attempt ID. Acceptance
+carries the original 19-byte confirmation, a certificate-name length (one
+byte), a public-key length (big-endian u16), and those two values. A grant has
+only the binding. FreeRDP's NLA authentication callback consumes it once and
+uses fixed synthetic values. The worker receives a certificate name for
+CredSSP and has no socket authority.
+
+FreeRDP 3.34.1's transport callbacks can supply a byte layer, but
+`nego_connect` normally runs X.224 and `transport_connect_nla` invokes the
+TLS callback. V1 attaches a plaintext BIO for the native TLS stream and
+passes the original confirmation through FreeRDP's negotiation parser.
+The activation wait takes readiness from the adopted layer, including EOF.
+That direct BIO has no pending write buffer. Reporting its unsupported
+`BIO_C_WRITE_BLOCKED` control as a nonzero result makes the upstream write
+loop recheck a buffer that does not exist. V1 implements the no-buffer result
+and prevents reconnect after the adopted transport closes.
+
+The qualification worker permits the initial NLA write after the real
+`nla_client_init` key request. The first peer message is subject to the
+existing minimum CredSSP version of 5. The worker stops before handing a
+challenge to SSPI. Its rings each hold 64 KiB, with a wake sequence for data,
+credit and closure. A hard close aborts the ring, including if graceful EOF
+was signaled before or after the abort. Graceful TLS EOF closes the worker's
+input and lets its final output drain. The worker endpoint's EOF drains those
+bytes to the TLS peer and ends the relay. The Node bridge starts the worker
+only when the owner has supplied input and reports cancellation on earlier
+EOF. The startup record timeout still applies to partial input. The synthetic
+launcher uses pipes and Rust duplex streams, so the test runs without a network
+listener.
+
+From the component checkout, with the same offline inputs as the preceding
+fixture, use a fresh build directory:
+
+```sh
+node freerdp-wasm/build.mjs "$PADDY_DEFERRED_SOURCE" \
+    "$PADDY_DEFERRED_EMSDK" "$PADDY_DEFERRED_ARCHIVES" \
+    "$scratch/stream-build" --native-stream-v1
+export PADDY_STREAM_ARTIFACTS="$scratch/stream-build/wasm/freerdp"
+node --test freerdp-wasm/native-stream-v1/worker.test.mjs
+cargo test --locked --manifest-path src-tauri/rdp-native/Cargo.toml real_worker -- --ignored
+```
+
+The Rust peer checks the first TSRequest on its TLS stream for version 6,
+an NTLM negotiate token and a client nonce, and checks the key seen by the
+actual NLA caller against each fixture certificate. The Node checks exercise
+binding, protocol, credential deferral and ring backpressure. The desktop
+integration still needs to construct the attempt from the trusted
+profile-open receipt on the same registration that owns the child lease,
+route the native policy request through the live Workspace session's
+certificate callback, and bind worker closure and its one-shot grant to
+that registration. Gateway consent remains with the native route owner.
