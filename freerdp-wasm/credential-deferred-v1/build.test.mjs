@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { readFixtureArtifacts } from './artifacts.mjs'
+import { readFixtureArtifacts, settingsSHA256, settingsSource } from './artifacts.mjs'
 
 const component = fileURLToPath(new URL('../../', import.meta.url))
 const build = fileURLToPath(new URL('../build.mjs', import.meta.url))
@@ -16,7 +16,6 @@ const source = process.env.PADDY_DEFERRED_SOURCE
 const artifacts = process.env.PADDY_DEFERRED_ARTIFACTS
 const emsdk = process.env.PADDY_DEFERRED_EMSDK
 const archives = process.env.PADDY_DEFERRED_ARCHIVES
-const settingsSource = '.qa/freerdp-wasm/freerdp/libfreerdp/common/settings_getters.c'
 
 async function inScratch (action) {
     const scratch = await mkdtemp(join(tmpdir(), 'paddy-fixture-test-'))
@@ -150,10 +149,11 @@ done
             'exported recipe applied the FreeRDP RAIL startup guard')
         assert.match(client, /#if defined\(CHANNEL_RAIL_CLIENT\)\n\s+rail_ipc_free\(cctx->railIpc\)/,
             'exported recipe applied the FreeRDP RAIL cleanup guard')
-        const manifest = JSON.parse(await readFile(join(artifacts, 'BUILD.json'), 'utf8'))
         const actualSettings = createHash('sha256').update(await readFile(join(output, settingsSource))).digest('hex')
-        assert.equal(actualSettings, manifest.buildSources[settingsSource],
-            'exported recipe applied the exact FreeRDP credential settings override')
+        assert.equal(actualSettings, settingsSHA256, 'nested export FreeRDP settings source digest must match the pin')
+        const manifest = JSON.parse(await readFile(join(artifacts, 'BUILD.json'), 'utf8'))
+        assert.equal(manifest.buildSources?.[settingsSource], settingsSHA256,
+            'artifact manifest FreeRDP settings source digest must match the pin')
     })
 })
 

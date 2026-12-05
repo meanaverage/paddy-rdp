@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const id = 'credential-deferred-v1'
-const settingsSource = '.qa/freerdp-wasm/freerdp/libfreerdp/common/settings_getters.c'
-const settingsSHA256 = 'fe1000cd50c3df4204ea690815f9a646d91688e1dc70227c7bd12f8a8a2a63fd'
+export const settingsSource = '.qa/freerdp-wasm/freerdp/libfreerdp/common/settings_getters.c'
+export const settingsSHA256 = 'fe1000cd50c3df4204ea690815f9a646d91688e1dc70227c7bd12f8a8a2a63fd'
 const sha256 = data => createHash('sha256').update(data).digest('hex')
 
 export async function readFixtureArtifacts (directory) {
