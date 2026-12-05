@@ -1,0 +1,86 @@
+# FreeRDP browser-worker build
+
+The FreeRDP and WinPR 3.34.1 assets in Tabby RDP v0.7.0 initialize in a dedicated
+browser worker in an isolated origin. Their launcher includes a browser-worker path.
+Tabby's separate IPC and socket adapter depends on Node and Electron.
+
+## Released assets
+
+Fetch the release into a private scratch directory outside the component checkout.
+
+```sh
+scratch=$(mktemp -d)
+git init -q "$scratch/tabby-rdp"
+git -C "$scratch/tabby-rdp" fetch --depth=1 https://github.com/meanaverage/tabby-rdp.git refs/tags/v0.7.0
+git -C "$scratch/tabby-rdp" checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
+```
+
+Use the files in `$scratch/tabby-rdp/wasm/freerdp` and retain the `BUILD.json` manifest
+and all six notices under `licenses/`. Retain the release's top-level MIT license
+with the client assets.
+
+| Released file | SHA-256 |
+| --- | --- |
+| `tabby-freerdp.js` | `e97a65023f8d8cf98181c14d680b20f1ccc950c039a3031e2f6e33727015b197` |
+| `tabby-freerdp.wasm` | `5dfde6944404d9ea2773f82c96a5fea1b47851d3dfd977f4fed6c46e09f7d33d` |
+| `BUILD.json` | `15775f6b133f42193ce26dc8c59809c44e579c3b3ee5fa295c0f8c49caee7e71` |
+
+## Browser-only rebuild
+
+The fallback build uses the pinned Tabby RDP sources and recipe with the
+Emscripten JavaScript target set to `worker`. It retains the release's
+FreeRDP patch, compile options, pinned libraries and IPC ABI.
+
+Use Git, Node 24 or newer, Python 3, CMake and Ninja. Set up the pinned emsdk
+in the same scratch directory.
+
+```sh
+git init -q "$scratch/emsdk"
+git -C "$scratch/emsdk" fetch --depth=1 https://github.com/emscripten-core/emsdk.git 35ff8a6d150541276abbc6bae512ca90bcfbe220
+git -C "$scratch/emsdk" checkout --detach FETCH_HEAD
+EM_CONFIG="$scratch/emsdk/.emscripten" "$scratch/emsdk/emsdk" install 6.0.12
+EM_CONFIG="$scratch/emsdk/.emscripten" "$scratch/emsdk/emsdk" activate 6.0.12
+```
+
+Download the three archives. The build verifies each against the release pins.
+
+```sh
+mkdir "$scratch/archives"
+curl -fL https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.34.1 \
+    -o "$scratch/archives/freerdp-3.34.1.tar.gz"
+curl -fL https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.3.3.tar.gz \
+    -o "$scratch/archives/libressl-4.3.3.tar.gz"
+curl -fL https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2 \
+    -o "$scratch/archives/zlib-1.3.2.tar.gz"
+node freerdp-wasm/build.mjs "$scratch/tabby-rdp" "$scratch/emsdk" "$scratch/archives" "$scratch/build"
+```
+
+The fresh build directory receives `wasm/freerdp/` with the Worker JavaScript, Wasm, notices
+and `BUILD.json`. The manifest records the release, library pins, effective build sources,
+and artifact hashes. Build output stays outside the component's packaged assets.
+
+## Isolated worker check
+
+Run the fixture with a built Paddy bundle through the host checkout's guarded
+private-copy launcher. Set `bundle`, `component`, and `scratch` to absolute paths.
+Run the command from the host checkout. To check the browser-only rebuild, use
+`$scratch/build/wasm/freerdp` as the artifact directory.
+
+```sh
+node scripts/check-copy.mjs run "$bundle" -- \
+    node "$component/freerdp-wasm/fixture/check.mjs" \
+    "$scratch/tabby-rdp/wasm/freerdp" "$PWD/scripts/check-copy.mjs"
+```
+
+The fixture serves only its own files on loopback and opens an isolated Browser
+pane. It loads the worker, submits the eight-byte non-start frame directly to
+the IPC input ring and verifies that native code consumes the entire frame,
+returns exit status 2 and leaves the output ring empty. It observes termination
+requests for all pool workers before terminating the outer worker and closing the
+fixture server. The check needs no credentials or RDP session.
+
+The build creates 16 pool workers at startup inside one dedicated engine worker,
+with 128 MiB of initial shared Wasm memory, a 1 GiB configured maximum and two
+1 MiB IPC rings. The local check covers initialization, input acknowledgement
+and cleanup in macOS WKWebView. RDP connections and other platforms require
+separate checks.
