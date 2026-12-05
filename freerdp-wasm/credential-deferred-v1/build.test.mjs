@@ -1,8 +1,8 @@
 import { strict as assert } from 'node:assert'
-import { spawnSync } from 'node:child_process'
-import { copyFile, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { readFixtureArtifacts } from './artifacts.mjs'
@@ -13,6 +13,8 @@ const guardedCheck = fileURLToPath(new URL('../fixture/check.mjs', import.meta.u
 const mode = '--credential-deferred-v1'
 const source = process.env.PADDY_DEFERRED_SOURCE
 const artifacts = process.env.PADDY_DEFERRED_ARTIFACTS
+const emsdk = process.env.PADDY_DEFERRED_EMSDK
+const archives = process.env.PADDY_DEFERRED_ARCHIVES
 
 async function inScratch (action) {
     const scratch = await mkdtemp(join(tmpdir(), 'paddy-fixture-test-'))
@@ -23,9 +25,9 @@ async function inScratch (action) {
     }
 }
 
-function rejectsBuild (args, message) {
-    const child = spawnSync(process.execPath, [build, ...args], { encoding: 'utf8' })
-    assert.equal(child.status, 1)
+function rejectsBuild (args, message, env = process.env) {
+    const child = spawnSync(process.execPath, [build, ...args], { encoding: 'utf8', env, timeout: 30_000 })
+    assert.equal(child.status, 1, child.error?.message ?? child.stderr)
     assert.match(child.stderr, message)
 }
 
@@ -65,16 +67,79 @@ test('guarded check rejects mixed modes and still requires a private copy', () =
     }
 })
 
-test('fixture build rejects destinations in the checkout and linked input directories', async () => {
+test('fixture build rejects each protected root and its aliases', async () => {
     assert.ok(source, 'Set PADDY_DEFERRED_SOURCE to the retained Tabby RDP checkout')
     await inScratch(async scratch => {
         const linked = join(scratch, 'retained')
+        const sdk = join(scratch, 'sdk')
+        const inputArchives = join(scratch, 'archives')
         await symlink(source, linked, 'dir')
-        for (const path of [component, join(component, 'fixture-output'), join(linked, 'fixture-output')]) {
-            rejectsBuild([source, component, component, path, mode],
+        await mkdir(sdk)
+        await mkdir(inputArchives)
+        for (const path of [component, ...[component, linked, sdk, inputArchives].map(root => join(root, 'fixture-output'))]) {
+            rejectsBuild([source, sdk, inputArchives, path, mode],
                 /Use a private fixture build directory outside the component and its inputs/)
         }
-        rejectsBuild([source, component, component, join(scratch, 'build'), mode], /Use emsdk commit/)
+        const otherSpelling = join(scratch, 'SDK')
+        let distinct = true
+        try {
+            await mkdir(otherSpelling)
+        } catch (error) {
+            if (error.code !== 'EEXIST') throw error
+            distinct = false
+        }
+        const child = spawnSync(process.execPath, [build, source, sdk, inputArchives, join(otherSpelling, 'fixture-output'), mode],
+            { encoding: 'utf8' })
+        assert.equal(child.status, 1, child.stderr)
+        assert.equal(child.stderr.includes('Use a private fixture build directory outside the component and its inputs'),
+            !distinct, 'filesystem aliases are protected and distinct paths may continue to SDK validation')
+        if (distinct) {
+            assert.match(child.stderr, /fatal: not a git repository/)
+        } else {
+            rejectsBuild([source, sdk, inputArchives, otherSpelling, mode],
+                /Use a private fixture build directory outside the component and its inputs/)
+        }
+        rejectsBuild([source, component, inputArchives, join(scratch, 'build'), mode], /Use emsdk commit/)
+    })
+})
+
+test('nested fixture export applies both patches before the compiler runs', async () => {
+    assert.ok(source && emsdk && archives, 'Set PADDY_DEFERRED_SOURCE, PADDY_DEFERRED_EMSDK and PADDY_DEFERRED_ARCHIVES')
+    await inScratch(async scratch => {
+        const outer = join(scratch, 'private-repo')
+        execFileSync('git', ['init', '-q', outer])
+        const output = join(outer, 'export')
+        // Stop at the FreeRDP configure step after the pinned recipe has unpacked and patched its inputs.
+        await writeFile(join(scratch, 'cmake'), `#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        -DFREERDP_SOURCE_DIR=*)
+            if git rev-parse --show-toplevel >/dev/null 2>&1; then
+                echo 'Fixture build recipe can discover an enclosing Git checkout' >&2
+                exit 78
+            fi
+            echo 'Reached fixture FreeRDP configure' >&2
+            exit 77 ;;
+    esac
+done
+`, { mode: 0o755 })
+        rejectsBuild([source, emsdk, archives, output, mode], /Reached fixture FreeRDP configure/, {
+            ...process.env,
+            PATH: [scratch, process.env.PATH].join(delimiter),
+            GIT_DIR: join(outer, '.git'),
+            GIT_WORK_TREE: outer,
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: 'core.bare',
+            GIT_CONFIG_VALUE_0: 'true',
+        })
+        const cmake = await readFile(join(output, 'native/CMakeLists.txt'), 'utf8')
+        assert.match(cmake, /^add_executable\(tabby-freerdp paddy-credential-deferred-v1\.c\)$/m,
+            'exported CMake selects the fixture entry point')
+        const client = await readFile(join(output, '.qa/freerdp-wasm/freerdp/client/common/client.c'), 'utf8')
+        assert.match(client, /#if defined\(CHANNEL_RAIL_CLIENT\)\n\s+cctx->railIpc = rail_ipc_new\(\)/,
+            'exported recipe applied the FreeRDP RAIL startup guard')
+        assert.match(client, /#if defined\(CHANNEL_RAIL_CLIENT\)\n\s+rail_ipc_free\(cctx->railIpc\)/,
+            'exported recipe applied the FreeRDP RAIL cleanup guard')
     })
 })
 
@@ -103,6 +168,7 @@ for (const [name, change] of [
 }
 
 for (const [name, change] of [
+    ['../build.mjs', manifest => { manifest.wrapperSHA256 = 'other' }],
     ['upstream.patch', manifest => { manifest.fixture.patchSHA256 = 'other' }],
     ['startup.c', manifest => { manifest.buildSources['native/paddy-credential-deferred-v1.c'] = 'other' }],
 ]) {

@@ -6,8 +6,9 @@ const next = [1, 0, 0, 0, 2, 1]
 const successor = [1, 0, 0, 0, 3, 1]
 const key = [0x30, 0x04, 0x02, 0x02, 0x00, 0xa7]
 const nextKey = [0x30, 0x04, 0x02, 0x02, 0x00, 0xb9]
-const untouched = [0, 0, 0, 0, 0]
-const installed = [1, 1, 1, 0, 0]
+const untouched = [0, 0, 0, 0, 0, 0]
+// The last word holds the presence bits for Username, Password and Domain.
+const installed = [1, 1, 1, 0, 0, 0b010]
 
 function expect (actual, expected, message) {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -30,7 +31,6 @@ class Attempt {
         this.ready = Promise.withResolvers()
         this.exit = Promise.withResolvers()
         this.failure = Promise.withResolvers()
-        this.failure.promise.catch(() => {})
         this.deadline = AbortSignal.timeout(12_000)
         this.deadline.addEventListener('abort', this.timeout, { once: true })
         worker.onerror = event => this.failure.reject(new Error(event.message))
@@ -43,8 +43,12 @@ class Attempt {
 
     timeout = () => this.failure.reject(new Error('Credential fixture worker timed out'))
 
+    exitedBefore (phase) {
+        return this.exit.promise.then(({ code }) => { throw new Error(`Worker exited ${code} before ${phase}`) })
+    }
+
     async start () {
-        const ready = await Promise.race([this.ready.promise, this.failure.promise])
+        const ready = await Promise.race([this.ready.promise, this.failure.promise, this.exitedBefore('fixture startup')])
         const { memory, inputAddress, outputAddress, evidenceAddress, created, active } = ready
         expect([memory.byteLength, created, active], [134_217_728, 16, 16], 'bounded Worker startup')
         this.generation = this.sessions.attach(memory, inputAddress, outputAddress)
@@ -64,12 +68,19 @@ class Attempt {
         while (bytes.length < expected.length) {
             const receipt = await Promise.race([
                 this.sessions.output(this.generation),
-                this.failure.promise,
-                this.exit.promise.then(({ code }) => { throw new Error(`Worker exited ${code} before fixture event`) }),
+                this.exitedBefore('fixture event'),
             ])
             expect(this.sessions.consumeOutput(receipt, chunk => bytes.push(...chunk)), true, 'fixture output credit')
         }
         expect(bytes, expected, 'native event bytes')
+    }
+
+    async drainInput () {
+        const result = await Promise.race([
+            this.sessions.inputDrained(this.generation),
+            this.exitedBefore('fixture input drained'),
+        ])
+        expect(result, 'drained', 'native consumed the partial frame')
     }
 
     async wait (binding = first) {
@@ -90,13 +101,15 @@ class Attempt {
             count + Number(marker.every((byte, index) => bytes[offset + index] === byte)), 0)
     }
 
-    counts () {
-        return Array.from(this.evidence, (_, index) => Atomics.load(this.evidence, index))
+    nativeEvidence (expected, state) {
+        const actual = Array.from(this.evidence, (_, index) => Atomics.load(this.evidence, index))
+        expect(actual.at(-1), expected.at(-1), `${state} native credential settings`)
+        expect(actual.slice(0, -1), expected.slice(0, -1), `${state} native boundaries`)
     }
 
     beforeCredentials (state) {
         expect(this.markerPublications(), 0, `${state} marker publications`)
-        expect(this.counts(), untouched, `${state} native boundaries`)
+        this.nativeEvidence(untouched, state)
         this.emptyOutput()
     }
 
@@ -109,9 +122,9 @@ class Attempt {
             if (receipt === 'stale') return this.exit.promise
             throw new Error('unexpected IPC output before exit')
         })
-        const event = await Promise.race([this.exit.promise, this.failure.promise, unexpectedOutput])
+        const event = await Promise.race([this.exit.promise, unexpectedOutput])
         expect([event.code, event.created, event.active], [code, 16, 0], 'native exit and pthread cleanup')
-        expect(this.counts(), counts, 'settled native boundaries')
+        this.nativeEvidence(counts, 'settled')
         this.emptyOutput()
     }
 
@@ -127,8 +140,10 @@ class Attempt {
 async function run (openWorker, scenario, sessions = new FixtureSessions()) {
     const attempt = new Attempt(openWorker(), sessions)
     try {
-        await attempt.start()
-        await scenario(attempt)
+        await Promise.race([attempt.failure.promise, (async () => {
+            await attempt.start()
+            await scenario(attempt)
+        })()])
     } finally {
         await attempt.dispose()
     }
@@ -139,7 +154,7 @@ async function installedPassword (attempt, binding, expectedKey) {
     await attempt.event(frame('k', [...binding, ...expectedKey]))
     expect(Atomics.load(attempt.input, 0), Atomics.load(attempt.input, 1), 'native consumed the complete credential frame')
     expect(attempt.markerPublications(), 1, 'one ring publication')
-    expect(attempt.counts(), installed, 'actual credential setter, readback and key dispatch')
+    attempt.nativeEvidence(installed, 'after delivery')
 }
 
 export const cases = new Map([
@@ -169,6 +184,17 @@ export const cases = new Map([
     ['refusal terminates the waiting attempt', rejectWhileWaiting(frame('r', first), 3)],
     ['a refusal from another attempt does not decide this attempt', rejectWhileWaiting(frame('r', next))],
     ['another generation cannot approve the waiting attempt', rejectWhileWaiting(frame('a', [1, 0, 0, 0, 2, 0]))],
+    ['generation binding includes all four bytes', async open => {
+        for (const index of [1, 2, 3]) {
+            await run(open, async attempt => {
+                const binding = [1, 0, 0, 0, 0, 0].with(index, 0x80)
+                await attempt.wait(binding)
+                const wrong = binding.with(index, 0x40)
+                await attempt.send(frame('a', wrong))
+                await attempt.exitWith(2)
+            })
+        }
+    }],
     ['another peer cannot approve the waiting attempt', rejectWhileWaiting(frame('a', [1, 0, 0, 0, 1, 1]))],
     ['another version cannot approve the waiting attempt', rejectWhileWaiting(frame('a', [2, ...first.slice(1)]))],
     ['wrong generation cannot deliver credentials after approval', rejectAfterApproval(password([1, 0, 0, 0, 2, 0]))],
@@ -186,6 +212,18 @@ export const cases = new Map([
             expect(Atomics.load(attempt.input, 0) - before, 5, 'overlong frame consumed only its header')
         })
     }],
+    ['each high length byte is checked before reading an otherwise valid payload', async open => {
+        for (const index of [1, 2, 3]) {
+            await run(open, async attempt => {
+                await attempt.wait()
+                await attempt.approve()
+                const before = Atomics.load(attempt.input, 0)
+                await attempt.send(password().with(index, 1))
+                await attempt.exitWith(2)
+                expect(Atomics.load(attempt.input, 0) - before, 5, 'overlong frame consumed only its header')
+            })
+        }
+    }],
     ['legacy startup is rejected by the isolated fixture artifact', rejectStart(frame('S', first))],
     ['approval before startup cannot arm a later attempt', rejectStart(frame('a', first))],
     ['unknown startup version is rejected', rejectStart(frame('d', [2, ...first.slice(1)]))],
@@ -196,7 +234,7 @@ export const cases = new Map([
         await run(open, async attempt => {
             await attempt.wait()
             await attempt.send(frame('a', first).slice(0, -1))
-            expect(await attempt.sessions.inputDrained(attempt.generation), 'drained', 'native consumed the partial frame')
+            await attempt.drainInput()
             attempt.close()
             await attempt.exitWith(2)
         })
@@ -209,7 +247,7 @@ export const cases = new Map([
             await attempt.exitWith(2)
         })
     }],
-    ['replacement and EOF retire a waiting worker before a fresh peer can qualify', async open => {
+    ['EOF and replacement retire waiting and partially supplied credentials before a fresh peer can qualify', async open => {
         const sessions = new FixtureSessions()
         let retiredGeneration
         await run(open, async retired => {
@@ -224,8 +262,12 @@ export const cases = new Map([
             expect(await sessions.input(retiredGeneration, Uint8Array.from(password())), 'stale',
                 'retired generation cannot publish a marker to its replacement')
             attempt.beforeCredentials('replacement')
-            await attempt.send(frame('a', first))
+            await attempt.approve(next)
+            await attempt.send(password(next).slice(0, -1))
+            await attempt.drainInput()
+            attempt.close()
             await attempt.exitWith(2)
+            expect(attempt.markerPublications(), 0, 'interrupted input had no complete marker')
         }, sessions)
         await run(open, async attempt => {
             await attempt.wait(successor)

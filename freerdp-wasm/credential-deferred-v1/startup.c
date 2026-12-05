@@ -30,8 +30,10 @@ static const Peer peers[] = {
     { { 0x30, 0x04, 0x02, 0x02, 0x00, 0xb9 } },
 };
 
-/* Shared counters remain readable after the worker closes both rings. */
-enum { SETTING_WRITES, MARKER_READBACKS, KEY_DISPATCHES, AUTH_WRITES, SOCKET_ATTEMPTS, EVIDENCE_COUNT };
+/* Shared evidence remains readable after the worker closes both rings. */
+enum { SETTING_WRITES, MARKER_READBACKS, KEY_DISPATCHES, AUTH_WRITES, SOCKET_ATTEMPTS,
+       CREDENTIAL_SETTINGS, EVIDENCE_COUNT };
+enum { HAS_USERNAME = 1, HAS_PASSWORD = 2, HAS_DOMAIN = 4 };
 static _Atomic uint32_t evidence[EVIDENCE_COUNT];
 
 EMSCRIPTEN_KEEPALIVE uintptr_t tabby_fixture_evidence(void)
@@ -116,15 +118,26 @@ static BOOL matches(const Frame* frame, const Frame* start, UINT32 tail)
            memcmp(frame->bytes, start->bytes, BINDING_SIZE) == 0;
 }
 
+static void observe_credentials(const rdpSettings* settings)
+{
+    const uint32_t present =
+        (freerdp_settings_get_string(settings, FreeRDP_Username) ? HAS_USERNAME : 0) |
+        (freerdp_settings_get_string(settings, FreeRDP_Password) ? HAS_PASSWORD : 0) |
+        (freerdp_settings_get_string(settings, FreeRDP_Domain) ? HAS_DOMAIN : 0);
+    atomic_store(&evidence[CREDENTIAL_SETTINGS], present);
+}
+
 static int qualify(rdpContext* context, const Frame* start)
 {
     Frame input;
+    observe_credentials(context->settings);
     if (!report('w', start->bytes, BINDING_SIZE) || !read_frame(&input))
         return 2;
     if (input.kind == 'r' && matches(&input, start, 0))
         return 3;
     if (input.kind != 'a' || !matches(&input, start, 0))
         return 2;
+    observe_credentials(context->settings);
     if (!report('a', start->bytes, BINDING_SIZE) || !read_frame(&input))
         return 2;
     if (input.kind != 'p' || !matches(&input, start, sizeof(marker) - 1) ||
@@ -136,6 +149,7 @@ static int qualify(rdpContext* context, const Frame* start)
     SecureZeroMemory(input.bytes, sizeof(input.bytes));
     if (!installed)
         return 1;
+    observe_credentials(context->settings);
 
     rdpTransport* transport = freerdp_get_transport(context);
     const BYTE* key = NULL;
@@ -174,11 +188,12 @@ int main(void)
     rdpTransportIo io = *freerdp_get_io_callbacks(context);
     io.GetPublicKey = public_key;
     io.WritePdu = deny_write;
-    /* The only mutable state shared with the caller is the bounded IPC and evidence counters. */
+    /* The only mutable state shared with the caller is the bounded IPC and evidence. */
     int status = 1;
     if (freerdp_set_io_callback_context(context, (void*)&peers[start.bytes[5]]) &&
         freerdp_set_io_callbacks(context, &io))
         status = qualify(context, &start);
+    observe_credentials(context->settings);
     freerdp_context_free(instance);
     freerdp_free(instance);
     return status;

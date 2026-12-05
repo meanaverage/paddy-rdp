@@ -12,6 +12,7 @@ export async function readFixtureArtifacts (directory) {
         throw new Error('Expected a credential-deferred-v1 Worker build of Tabby RDP v0.7.0')
     }
     for (const [path, digest] of [
+        ['../build.mjs', manifest.wrapperSHA256],
         ['upstream.patch', manifest.fixture.patchSHA256],
         ['startup.c', manifest.buildSources?.['native/paddy-credential-deferred-v1.c']],
     ]) {

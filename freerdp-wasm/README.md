@@ -147,19 +147,23 @@ retained=/Users/ah/paddy-evidence/paddy-rdp-0.7.0
 export PADDY_TS_CACHE=/Users/ah/itabby/.git/modules/components/paddy-rdp/.build/tabby
 export PADDY_TABBY_ROOT="$PADDY_TS_CACHE"
 export PADDY_DEFERRED_SOURCE="$retained/tabby-rdp-v0.7.0"
+export PADDY_DEFERRED_EMSDK="$retained/freerdp/toolchain/emsdk"
+export PADDY_DEFERRED_ARCHIVES="$retained/freerdp/archives"
 export PADDY_DEFERRED_ARTIFACTS="$scratch/build/wasm/freerdp"
 node freerdp-wasm/build.mjs "$PADDY_DEFERRED_SOURCE" \
-    "$retained/freerdp/toolchain/emsdk" "$retained/freerdp/archives" \
+    "$PADDY_DEFERRED_EMSDK" "$PADDY_DEFERRED_ARCHIVES" \
     "$scratch/build" --credential-deferred-v1
 node --test freerdp-wasm/credential-deferred-v1/*.test.mjs
 ```
 
 The pinned recipe checks the Emscripten version and the three archive hashes
 and verifies the configured FreeRDP and WinPR versions. `BUILD.json` includes
-the release identity, patch digest, effective fixture source and recipe digests,
-and the JavaScript and Wasm SHA-256 hashes. The test launchers match the manifest
-to the local source and verify both artifacts before loading them together.
-Keep the output outside the component and its build inputs.
+the release identity, wrapper digest, patch digest, effective fixture source and
+recipe digests, and the JavaScript and Wasm SHA-256 hashes. The test launchers
+match the manifest to the local wrapper and fixture sources and verify both
+artifacts before loading them together. The wrapper resolves filesystem aliases
+before protecting the component and its build inputs. Both patches run in the
+fresh export independently of any enclosing Git checkout.
 
 ### Native and worker boundaries
 
@@ -182,13 +186,15 @@ For example, generation 1 and peer 0 return
 
 The launcher runs cases over the real shared rings with the existing slab,
 credit and detach controls. It inspects published bytes before approval and
-after delivery. Native counters observe the real Username, Password and
-Domain setter calls, successful password readback, successful library key
-dispatch, transport writes and socket attempts. A refusal or bad frame
-terminates that attempt. EOF before
-delivery leaves the settings untouched. A replacement closes both retired
-rings and receives a fresh native context and transport. The worker checks for
-a second command after delivery and permits only EOF.
+after delivery. Native readbacks observe Username, Password and Domain before
+approval, after approval without credentials, and when the attempt settles.
+Separate counters record ordinary setter calls, successful dummy password
+readback, successful library key dispatch, transport writes and socket attempts.
+A refusal or bad frame terminates the attempt. EOF before delivery leaves the
+settings untouched. A deadline or Worker error detaches both rings and terminates
+the Worker even if a ring wait is pending. A replacement receives a fresh native
+context and transport. The worker checks for a second command after delivery
+and permits only EOF.
 
 The fixture executable contains only the synthetic entry point. Its transport
 write callback rejects writes and the socket wrapper rejects socket creation.
