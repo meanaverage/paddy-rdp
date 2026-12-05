@@ -117,6 +117,14 @@ async function checkClipboard() {
         return entry
     }
 
+    async function closePane(entry) {
+        if (entry.pane && desktop.sessions.has(entry.pane)) desktop.disconnect(entry.pane)
+        entry.finish?.()
+        if (entry.running) await Promise.race([entry.running, delay(2000)])
+        if (entry.tab && app.tabs.includes(entry.tab)) await zone.run(() => app.closeTab(entry.tab, false))
+        entry.backend?.runtime?.dispose()
+    }
+
     function focus(entry) {
         entry.element.shadowRoot.querySelector('canvas').focus({ preventScroll: true })
         equal(document.activeElement === entry.element, true, 'desktop canvas focus')
@@ -169,8 +177,7 @@ async function checkClipboard() {
         equal(pending(both), undefined, 'successful copy retires the action')
         equal(notice(both), null, 'successful copy clears its notice')
         requireValue(both.session.overlay.querySelector('.trd-toast')?.textContent.includes('Save to Downloads'), 'the file offer was lost')
-        both.finish()
-        await both.running
+        await closePane(both)
 
         const receive = await openPane('fromRemote')
         equal(await desktop.sendClipboard(receive.session), false, 'sending is blocked in receive-only mode')
@@ -204,8 +211,7 @@ async function checkClipboard() {
         await revoked()
         await checkLocal('Receive-only offer')
         equal(receive.sent.length, 0, 'receive-only sent nothing')
-        receive.finish()
-        await receive.running
+        await closePane(receive)
 
         const off = await openPane('off')
         equal(off.deliver, undefined, 'off does not register incoming callbacks')
@@ -218,13 +224,7 @@ async function checkClipboard() {
         if (realDocumentFocus) Object.defineProperty(document, 'hasFocus', realDocumentFocus)
         else delete document.hasFocus
         desktop.connect = originalConnect
-        for (const entry of entries.reverse()) {
-            entry.finish?.()
-            if (entry.running) await Promise.race([entry.running, delay(2000)])
-            if (entry.pane && desktop.sessions.has(entry.pane)) desktop.disconnect(entry.pane)
-            if (entry.tab && app.tabs.includes(entry.tab)) await zone.run(() => app.closeTab(entry.tab, false))
-            entry.backend?.runtime?.dispose()
-        }
+        for (const entry of entries.reverse()) await closePane(entry)
         await navigator.clipboard.writeText('')
     }
 }
