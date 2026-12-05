@@ -15,6 +15,7 @@ use super::{gateway, PageReceipt, Proxies, ProxyTable, SshPage, Upstream};
 enum Revocation {
     Stopped,
     Replaced,
+    /// The owning page retired or the managed proxy state was dropped.
     PageRetired,
 }
 
@@ -175,6 +176,9 @@ impl Attempt {
             result = async { drive(route).await } => {
                 match *revoked.borrow() {
                     Some(reason) => Err(Error::Revoked(reason)),
+                    None if revoked.has_changed().is_err() => {
+                        Err(Error::Revoked(Revocation::PageRetired))
+                    }
                     None => result,
                 }
             }

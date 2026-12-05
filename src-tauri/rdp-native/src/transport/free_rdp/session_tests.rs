@@ -452,33 +452,102 @@ async fn retirement_during_attach_completion_discards_the_result() {
 }
 
 #[tokio::test]
+async fn stop_during_attach_completion_preserves_the_stop_reason() {
+    let proxies = Proxies::default();
+    let attempt = begin(&proxies, page(&proxies, "main"), PANE);
+    let stop = attempt.stop_handle();
+    let proof = peer(&attempt);
+    assert_eq!(
+        attempt
+            .run(proof, |_| {
+                stop.stop();
+                ready(Ok(()))
+            })
+            .await,
+        Err(Error::Revoked(Revocation::Stopped)),
+        "a recorded stop takes precedence over channel closure"
+    );
+}
+
+#[tokio::test]
+async fn dropping_managed_state_during_driver_completion_discards_the_outcome() {
+    for outcome in [Ok(()), Err(Error::Transport)] {
+        let proxies = Proxies::default();
+        let attempt = begin(&proxies, page(&proxies, "main"), PANE);
+        let proof = peer(&attempt);
+        let (complete, completion) = oneshot::channel::<()>();
+        let completed = Cell::new(false);
+        let mut driver = Box::pin(attempt.run(proof, |_| async {
+            completion.await.unwrap();
+            drop(proxies);
+            completed.set(true);
+            outcome
+        }));
+        assert!(
+            poll_once(driver.as_mut()).await.is_pending(),
+            "driver must wait for its completion gate"
+        );
+        complete.send(()).expect("completion gate is open");
+        let result = tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .expect("driver completion must settle the attempt");
+        assert!(completed.get(), "driver must reach its terminal outcome");
+        assert_eq!(
+            result,
+            Err(Error::Revoked(Revocation::PageRetired)),
+            "managed state shutdown must discard the driver's terminal outcome"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropping_managed_state_before_run_skips_the_driver() {
+    let proxies = Proxies::default();
+    let attempt = begin(&proxies, page(&proxies, "main"), PANE);
+    let proof = peer(&attempt);
+    drop(proxies);
+
+    let entered = Cell::new(false);
+    let result = attempt
+        .run(proof, |_| {
+            entered.set(true);
+            ready(Ok(()))
+        })
+        .await;
+    assert!(!entered.get(), "retired attempt must skip the driver");
+    assert_eq!(result, Err(Error::Revoked(Revocation::PageRetired)));
+}
+
+#[tokio::test]
 async fn dropping_managed_state_retires_the_driver_without_retaining_the_proxy_table() {
     let proxies = Proxies::default();
     let table = Arc::downgrade(&proxies.table);
     let attempt = begin(&proxies, page(&proxies, "main"), PANE);
     let stop = attempt.stop_handle();
     let proof = peer(&attempt);
-    let entered = Cell::new(false);
+    let (attach_entered, entered) = oneshot::channel();
     let (attach, attached) = oneshot::channel::<()>();
-    let mut driver = Box::pin(attempt.run(proof, |_| {
-        entered.set(true);
-        async move {
-            attached.await.unwrap();
-            Ok(())
-        }
+    let driver = tokio::spawn(attempt.run(proof, |_| async move {
+        attach_entered.send(()).unwrap();
+        attached.await.unwrap();
+        Ok(())
     }));
-    assert!(poll_once(driver.as_mut()).await.is_pending());
-    assert!(entered.get(), "pending driver must have entered attach");
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("driver must enter attach")
+        .expect("driver must signal attach entry");
     assert!(!attach.is_closed(), "driver must still own the attach gate");
 
     drop(proxies);
     assert!(table.upgrade().is_none(), "proxy table must be released");
-    let result = tokio::time::timeout(Duration::from_secs(1), driver.as_mut())
+    let result = tokio::time::timeout(Duration::from_secs(1), driver)
         .await
-        .expect("managed state shutdown must settle the driver");
-    assert!(
-        matches!(result, Err(Error::Revoked(_))),
-        "managed state shutdown must cancel the driver: {result:?}"
+        .expect("managed state shutdown must wake and settle the driver")
+        .expect("driver task must join");
+    assert_eq!(
+        result,
+        Err(Error::Revoked(Revocation::PageRetired)),
+        "managed state shutdown must retire the driver"
     );
     assert!(
         attach.is_closed(),
