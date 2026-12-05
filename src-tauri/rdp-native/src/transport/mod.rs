@@ -245,6 +245,17 @@ pub struct Proxies {
     table: Arc<Mutex<ProxyTable>>,
 }
 
+impl Drop for Proxies {
+    fn drop(&mut self) {
+        // A pending stop can still hold the table after managed state shuts down.
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.free_rdp.retire_all();
+    }
+}
+
 struct PageReceipt {
     owner: String,
     generation: u64,

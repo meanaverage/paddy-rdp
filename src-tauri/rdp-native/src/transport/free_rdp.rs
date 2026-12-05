@@ -196,6 +196,12 @@ impl Attempts {
             }
         });
     }
+
+    pub(super) fn retire_all(&mut self) {
+        for (_, revocation) in self.0.drain() {
+            revocation.send_replace(Some(Revocation::PageRetired));
+        }
+    }
 }
 
 /// Provided by a native bridge that attests the isolated instance. A header or a renderer
@@ -277,7 +283,7 @@ impl Registration {
             Some(Revocation::Stopped) => Err(FreeRdpViewRefusal::Stopped),
             Some(Revocation::Replaced) => Err(FreeRdpViewRefusal::Replaced),
             Some(Revocation::PageRetired) => Err(FreeRdpViewRefusal::PageRetired),
-            None if generation.is_closed() => Err(FreeRdpViewRefusal::PageRetired),
+            None if generation.has_changed().is_err() => Err(FreeRdpViewRefusal::PageRetired),
             None => apply(generation),
         }
     }

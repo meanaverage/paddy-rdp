@@ -90,10 +90,10 @@ fn readiness_requires_the_exact_tuple_origin() {
         lease.ready(
             &binding,
             &sender,
-            &url("http://127.0.0.1:39201/engine.html#ready")
+            &url("http://127.0.0.1:39201/reloaded.html?mode=isolated#ready"),
         ),
         Ok(()),
-        "the same native tuple origin qualifies"
+        "path and query changes at the same tuple origin qualify"
     );
 }
 
@@ -152,6 +152,21 @@ fn close_and_cancellation_refuse_late_delivery() {
 }
 
 #[test]
+fn stop_after_binding_refuses_first_readiness() {
+    let proxies = Proxies::default();
+    let mut lease = register(&proxies, "main", PANE);
+    let (binding, sender) = bind(&mut lease);
+
+    lease.stop();
+
+    assert_eq!(
+        lease.ready(&binding, &sender, &url(ENGINE)),
+        Err(Refusal::Stopped),
+        "stopping a bound lease refuses its first readiness callback"
+    );
+}
+
+#[test]
 fn replacement_refuses_the_old_binding_and_leaves_the_successor_live() {
     let proxies = Proxies::default();
     let mut old = register(&proxies, "main", PANE);
@@ -183,12 +198,12 @@ fn replacement_refuses_the_old_binding_and_leaves_the_successor_live() {
 fn reset_retires_only_its_owner_and_late_delivery_keeps_its_refusal() {
     let proxies = Proxies::default();
     let mut old = register(&proxies, "main", PANE);
+    let mut second = register(&proxies, "main", Uuid::from_u128(8));
     let mut other = register(&proxies, "main-2", PANE);
     let (old_binding, old_sender) = bind(&mut old);
+    let (second_binding, second_sender) = bind(&mut second);
     let (other_binding, other_sender) = bind(&mut other);
     proxies.reset("main");
-    let mut next = register(&proxies, "main", PANE);
-    let (next_binding, next_sender) = bind(&mut next);
     let observed = url(ENGINE);
 
     assert_eq!(
@@ -197,11 +212,18 @@ fn reset_retires_only_its_owner_and_late_delivery_keeps_its_refusal() {
         "reset retires the original owner's lease"
     );
     assert_eq!(
+        second.ready(&second_binding, &second_sender, &observed),
+        Err(Refusal::PageRetired),
+        "reset retires the owner's second lease too"
+    );
+    let mut next = register(&proxies, "main", PANE);
+    let (next_binding, next_sender) = bind(&mut next);
+    drop(old);
+    assert_eq!(
         next.ready(&old_binding, &old_sender, &observed),
         Err(Refusal::StaleAttempt),
-        "a callback from the previous workspace cannot qualify the reused pane"
+        "a callback delivered after the old lease drops cannot qualify the reused pane"
     );
-    drop(old);
     assert_eq!(next.ready(&next_binding, &next_sender, &observed), Ok(()));
     assert_eq!(
         other.ready(&other_binding, &other_sender, &observed),
