@@ -259,9 +259,14 @@ The qualification worker permits the initial NLA write after the real
 `nla_client_init` key request. The first peer message is subject to the
 existing minimum CredSSP version of 5. The worker stops before handing a
 challenge to SSPI. Its rings each hold 64 KiB, with a wake sequence for data,
-credit and closure. An owner dropping the worker endpoint closes the attempt's
-relay. The synthetic launcher uses pipes and Rust duplex streams so the test
-runs without a network listener.
+credit and closure. A hard close aborts the ring, including if graceful EOF
+was signaled before or after the abort. Graceful TLS EOF closes the worker's
+input and lets its final output drain. The worker endpoint's EOF drains those
+bytes to the TLS peer and ends the relay. The Node bridge starts the worker
+only when the owner has supplied input and reports cancellation on earlier
+EOF. The startup record timeout still applies to partial input. The synthetic
+launcher uses pipes and Rust duplex streams, so the test runs without a network
+listener.
 
 From the component checkout, with the same offline inputs as the preceding
 fixture, use a fresh build directory:

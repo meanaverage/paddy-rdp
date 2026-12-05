@@ -39,6 +39,34 @@ fn driver(
 
 #[tokio::test]
 async fn worker_scope_mismatch_never_releases_control_bytes() {
+    for (field, wrong) in [
+        (
+            "profile",
+            CredentialScope {
+                profile: "ssh:workspace/desktop:other".into(),
+                ..scope()
+            },
+        ),
+        (
+            "desktop account",
+            CredentialScope {
+                desktop_account: "other/account".into(),
+                ..scope()
+            },
+        ),
+        (
+            "gateway account",
+            CredentialScope {
+                gateway_account: Some("other/account".into()),
+                ..scope()
+            },
+        ),
+    ] {
+        assert_scope_mismatch(field, wrong).await;
+    }
+}
+
+async fn assert_scope_mismatch(field: &str, wrong: CredentialScope) {
     let proxies = Proxies::default();
     let (raw, fixture) = fixture();
     let (attempt, proof) = admit(&proxies, raw, NAME);
@@ -62,29 +90,25 @@ async fn worker_scope_mismatch_never_releases_control_bytes() {
     });
     let (policy, task) = driver(attempt, proof, client, worker);
     let policy = soon(policy).await.unwrap();
-    assert_eq!(policy.scope, scope());
-    assert_eq!(
-        policy.decision.certificate.fingerprint,
-        expected_fingerprint
-    );
+    assert_eq!(policy.scope(), &scope());
+    assert_eq!(policy.certificate().fingerprint, expected_fingerprint);
     let mut byte = [0];
     assert!(std::pin::pin!(observe.read(&mut byte))
         .as_mut()
         .now_or_never()
         .is_none());
-    let mut wrong = scope();
-    wrong.gateway_account = Some("other/account".into());
     assert!(policy.reply(&wrong, Ok(())));
     assert_eq!(
         soon(observe.read(&mut byte)).await.unwrap(),
         0,
-        "scope mismatch must keep the worker credential-free"
+        "{field} mismatch must keep the worker credential-free"
     );
     assert_eq!(
         soon(task).await.unwrap(),
         Err(Error::CertificateRefused(
             "FreeRDP credential scope mismatch".into()
-        ))
+        )),
+        "{field} mismatch must refuse the policy decision"
     );
     soon(server).await.unwrap();
 }
@@ -129,6 +153,103 @@ async fn worker_write_blocked_by_credit_closes_at_replacement() {
     );
     assert_eq!(*successor.registration.0.generation.borrow(), None);
     soon(server).await.unwrap();
+}
+
+async fn approved_relay(
+    proxies: &Proxies,
+) -> (
+    DuplexStream,
+    tokio_rustls::server::TlsStream<DuplexStream>,
+    JoinHandle<Result<(), Error>>,
+) {
+    let (raw, fixture) = fixture();
+    let (attempt, proof) = admit(proxies, raw, NAME);
+    let (worker, mut observe) = duplex(128);
+    let Fixture {
+        client,
+        mut remote,
+        acceptor,
+        expected_key,
+        ..
+    } = fixture;
+    let server = tokio::spawn(async move {
+        assert!(negotiate(&mut remote, &HYBRID).await);
+        acceptor.accept(remote).await.unwrap()
+    });
+    let (policy, task) = driver(attempt, proof, client, worker);
+    assert!(soon(policy).await.unwrap().reply(&scope(), Ok(())));
+    let peer = soon(server).await.unwrap();
+    // V1 has a 17-byte start, 18-byte acceptance prefix, 19-byte confirm,
+    // three length bytes and an 18-byte grant besides the name and key.
+    let mut controls = vec![0; 75 + NAME.len() + expected_key.len()];
+    soon(observe.read_exact(&mut controls)).await.unwrap();
+    (observe, peer, task)
+}
+
+#[tokio::test]
+async fn worker_eof_forwards_final_bytes_and_retires_with_peer_still_open() {
+    let proxies = Proxies::default();
+    let (mut worker, mut peer, task) = approved_relay(&proxies).await;
+    worker.write_all(b"final worker bytes").await.unwrap();
+    worker.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    soon(peer.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, b"final worker bytes");
+    let outcome = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("worker EOF must end the relay while the peer's write side stays open");
+    assert_eq!(outcome.unwrap(), Ok(()));
+    drop(peer);
+}
+
+#[tokio::test]
+async fn peer_eof_closes_worker_input_and_drains_final_worker_output() {
+    let proxies = Proxies::default();
+    let (mut worker, mut peer, task) = approved_relay(&proxies).await;
+    peer.write_all(b"final peer bytes").await.unwrap();
+    peer.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    soon(worker.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, b"final peer bytes");
+    assert!(
+        !task.is_finished(),
+        "peer EOF must leave worker output open"
+    );
+    worker.write_all(b"worker after peer EOF").await.unwrap();
+    worker.shutdown().await.unwrap();
+
+    received.clear();
+    soon(peer.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, b"worker after peer EOF");
+    assert_eq!(soon(task).await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn abrupt_peer_eof_keeps_the_relay_transport_error() {
+    let proxies = Proxies::default();
+    let (_worker, peer, task) = approved_relay(&proxies).await;
+    drop(peer);
+    assert_eq!(soon(task).await.unwrap(), Err(Error::Transport));
+}
+
+#[tokio::test]
+async fn retiring_an_active_relay_closes_both_directions() {
+    let proxies = Proxies::default();
+    let (mut worker, mut peer, task) = approved_relay(&proxies).await;
+    assert!(!task.is_finished());
+    proxies.reset("workspace");
+    assert_eq!(
+        soon(task).await.unwrap(),
+        Err(Error::Revoked(Revocation::PageRetired))
+    );
+    let mut byte = [0];
+    assert_eq!(soon(worker.read(&mut byte)).await.unwrap(), 0);
+    assert_eq!(
+        soon(peer.read(&mut byte)).await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
 }
 
 // Tokio's ChildStdin shutdown on Unix leaves the pipe open. Drop it when the
@@ -233,11 +354,8 @@ async fn real_worker_sends_initial_nla_on_the_accepted_native_stream() {
         let report = tokio::spawn(child.wait_with_output());
         let (request, task) = driver(attempt, proof, client, worker);
         let request = soon(request).await.unwrap();
-        assert_eq!(
-            request.decision.certificate.fingerprint,
-            expected_fingerprint
-        );
-        assert_eq!(request.scope, scope());
+        assert_eq!(request.certificate().fingerprint, expected_fingerprint);
+        assert_eq!(request.scope(), &scope());
         assert!(!server.is_finished(), "the peer waits for native approval");
         assert!(request.reply(&scope(), Ok(())));
         timeout(Duration::from_secs(40), async {
@@ -322,10 +440,7 @@ async fn real_worker_gets_no_auth_after_policy_refusal_non_nla_or_retirement() {
             }
             "refused" => {
                 let request = soon(request).await.unwrap();
-                assert_eq!(
-                    request.decision.certificate.fingerprint,
-                    expected_fingerprint
-                );
+                assert_eq!(request.certificate().fingerprint, expected_fingerprint);
                 assert!(request.reply(&scope(), Err("policy refused".into())));
                 Err(Error::CertificateRefused("policy refused".into()))
             }
@@ -348,8 +463,6 @@ async fn real_worker_gets_no_auth_after_policy_refusal_non_nla_or_retirement() {
             String::from_utf8_lossy(&report.stderr)
         );
         let evidence: serde_json::Value = serde_json::from_slice(&report.stderr).unwrap();
-        assert_eq!(evidence["state"][1], 0);
-        assert_eq!(evidence["state"][2], 0);
-        assert_eq!(evidence["key"], "");
+        assert_eq!(evidence, serde_json::json!({ "cancelled": true }), "{mode}");
     }
 }

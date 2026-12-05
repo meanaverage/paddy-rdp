@@ -5,6 +5,9 @@ const READ = 0
 const WRITE = 1
 const CLOSED = 2
 const CHANGED = 3
+const OPEN = 0
+const ABORTED = 1
+const FINISHED = 2
 
 export class StreamRing {
     constructor (memory, address) {
@@ -17,29 +20,28 @@ export class StreamRing {
         Atomics.notify(this.cursors, CHANGED)
     }
 
-    finishInput () {
-        Atomics.store(this.cursors, CLOSED, 2)
-        this.#notify()
+    finish () {
+        if (Atomics.compareExchange(this.cursors, CLOSED, OPEN, FINISHED) === OPEN) this.#notify()
     }
 
     close () {
-        Atomics.store(this.cursors, CLOSED, 1)
-        this.#notify()
+        if (Atomics.exchange(this.cursors, CLOSED, ABORTED) !== ABORTED) this.#notify()
     }
 
     #positions () {
         const version = Atomics.load(this.cursors, CHANGED)
+        const closed = Atomics.load(this.cursors, CLOSED)
         const read = Atomics.load(this.cursors, READ) >>> 0
         const write = Atomics.load(this.cursors, WRITE) >>> 0
         const used = (write - read) >>> 0
         if (used > CAPACITY) throw new Error('Native FreeRDP ring cursor exceeds capacity')
-        return { version, read, write, used }
+        return { version, closed, read, write, used }
     }
 
     async write (data) {
         for (let offset = 0; offset < data.length;) {
-            const { version, write, used } = this.#positions()
-            if (Atomics.load(this.cursors, CLOSED)) return false
+            const { version, closed, write, used } = this.#positions()
+            if (closed !== OPEN) return false
             const position = write % CAPACITY
             const count = Math.min(data.length - offset, CAPACITY - used, CAPACITY - position)
             if (!count) {
@@ -56,16 +58,17 @@ export class StreamRing {
 
     async drain (deliver) {
         for (;;) {
-            const { version, read, used } = this.#positions()
-            if (Atomics.load(this.cursors, CLOSED)) return
+            const { version, closed, read, used } = this.#positions()
+            if (closed === ABORTED) return
             if (!used) {
+                if (closed === FINISHED) return
                 await Atomics.waitAsync(this.cursors, CHANGED, version).value
                 continue
             }
             const position = read % CAPACITY
             const count = Math.min(used, CAPACITY - position)
             await deliver(this.bytes.slice(position, position + count))
-            if (Atomics.load(this.cursors, CLOSED)) return
+            if (Atomics.load(this.cursors, CLOSED) === ABORTED) return
             Atomics.store(this.cursors, READ, read + count)
             this.#notify()
         }

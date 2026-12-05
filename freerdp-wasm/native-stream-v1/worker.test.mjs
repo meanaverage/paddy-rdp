@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
-import { startWorker } from './node.mjs'
+import { relay, startWorker } from './node.mjs'
 import { CAPACITY, StreamRing } from './rings.mjs'
 
 const artifacts = process.env.PADDY_STREAM_ARTIFACTS
@@ -49,14 +50,28 @@ test('ring preserves wrap order and returns exactly one slab of credit', async (
     Atomics.store(ring.cursors, 0, cursor)
     Atomics.store(ring.cursors, 1, cursor)
     assert.equal(await ring.write(Uint8Array.of(17, 18, 19, 20)), true)
+    ring.finish()
     const forwarded = []
+    const deliveringFirst = Promise.withResolvers()
+    const releaseFirst = Promise.withResolvers()
     const drain = ring.drain(async bytes => {
         forwarded.push(...bytes)
-        if (forwarded.length === 4) ring.close()
+        if (forwarded.length === 2) {
+            deliveringFirst.resolve()
+            await releaseFirst.promise
+        }
     })
+    const enteredDelivery = await Promise.race([
+        deliveringFirst.promise.then(() => true),
+        drain.then(() => false),
+    ])
+    assert.equal(enteredDelivery, true, 'graceful finish delivers buffered bytes')
+    assert.deepEqual(forwarded, [17, 18])
+    assert.equal(Atomics.load(ring.cursors, 0) >>> 0, cursor, 'pending delivery holds its credit')
+    releaseFirst.resolve()
     await drain
     assert.deepEqual(forwarded, [17, 18, 19, 20])
-    assert.equal(Atomics.load(ring.cursors, 0) >>> 0, 0)
+    assert.equal(Atomics.load(ring.cursors, 0) >>> 0, 2)
     assert.equal(await ring.write(Uint8Array.of(80)), false)
 })
 
@@ -75,11 +90,100 @@ test('ring closure wakes an empty reader and a full writer', async () => {
     ])
 })
 
+test('ring abort keeps pending bytes unread in either finish order', async () => {
+    for (const first of ['close', 'finish']) {
+        const ring = new StreamRing(new SharedArrayBuffer(CAPACITY + 16), 0)
+        assert.equal(await ring.write(Uint8Array.of(17, 18)), true)
+        ring[first]()
+        ring[first === 'close' ? 'finish' : 'close']()
+        await ring.drain(() => assert.fail(`${first} followed by closure let pending bytes escape`))
+        assert.equal(await ring.write(Uint8Array.of(19)), false)
+        assert.equal(Atomics.load(ring.cursors, 0), 0)
+    }
+})
+
+test('ring abort interrupts pending delivery during a graceful drain', async () => {
+    const ring = new StreamRing(new SharedArrayBuffer(CAPACITY + 16), 0)
+    assert.equal(await ring.write(Uint8Array.of(17, 18)), true)
+    ring.finish()
+    const offered = Promise.withResolvers()
+    const releaseDelivery = Promise.withResolvers()
+    const drain = ring.drain(async bytes => {
+        offered.resolve(bytes)
+        await releaseDelivery.promise
+    })
+    assert.deepEqual(await Promise.race([offered.promise, drain]), Uint8Array.of(17, 18))
+    const wake = Atomics.load(ring.cursors, 3)
+    ring.close()
+    ring.close()
+    ring.finish()
+    assert.equal(Atomics.load(ring.cursors, 3), wake + 1, 'only the abort transition wakes peers')
+    releaseDelivery.resolve()
+    await drain
+    assert.equal(Atomics.load(ring.cursors, 0), 0, 'abort stops credit even after delivery starts')
+})
+
 test('ring rejects ambiguous cursor distances before copying', async () => {
     const ring = new StreamRing(new SharedArrayBuffer(CAPACITY + 16), 0)
     Atomics.store(ring.cursors, 1, 65537)
     await assert.rejects(ring.drain(() => assert.fail('ambiguous cursor copied bytes')), /ring cursor exceeds capacity/)
     assert.equal(Atomics.load(ring.cursors, 1), 65537)
+})
+
+test('fixture EOF before owner data cancels without starting a worker', async () => {
+    const owner = new PassThrough()
+    const report = relay(owner, () => assert.fail('started before owner data'),
+        () => assert.fail('forwarded output without starting'))
+    report.catch(() => {})
+    await setImmediate()
+    owner.end()
+    assert.deepEqual(await report, { cancelled: true })
+})
+
+test('fixture waits for owner data before starting and delivers final worker bytes', async () => {
+    const owner = new PassThrough()
+    const input = new StreamRing(new SharedArrayBuffer(CAPACITY + 16), 0)
+    const output = new StreamRing(new SharedArrayBuffer(CAPACITY + 16), 0)
+    const started = Promise.withResolvers()
+    const exited = Promise.withResolvers()
+    const offered = Promise.withResolvers()
+    const releaseDelivery = Promise.withResolvers()
+    const initial = []
+    let starts = 0
+    let terminated = false
+    const report = relay(owner, () => {
+        starts++
+        const worker = {
+            postMessage (message) {
+                assert.deepEqual(message, { type: 'start' })
+                assert.equal(Atomics.load(input.cursors, 1), 3, 'owner bytes are ready when main starts')
+                started.resolve()
+                input.drain(bytes => initial.push(...bytes)).then(async () => {
+                    await output.write(Uint8Array.of(17, 18))
+                    exited.resolve({ code: 0, active: 0 })
+                }).catch(exited.reject)
+            },
+            async terminate () { terminated = true },
+        }
+        return { worker, input, output, state: [], exited: exited.promise, key: () => [] }
+    }, async bytes => {
+        offered.resolve(bytes)
+        await releaseDelivery.promise
+    })
+    await setImmediate()
+    assert.equal(starts, 0, 'owner handshake and approval may still be pending')
+    owner.write(Buffer.from([7, 8, 9]))
+    await Promise.race([started.promise, report])
+    assert.equal(starts, 1)
+    owner.end()
+    assert.deepEqual(await offered.promise, Uint8Array.of(17, 18))
+    await exited.promise
+    await setImmediate()
+    assert.equal(terminated, false, 'worker exit must wait for pending delivery')
+    releaseDelivery.resolve()
+    assert.deepEqual(await report, { code: 0, active: 0, state: [], key: '' })
+    assert.deepEqual(initial, [7, 8, 9])
+    assert.equal(terminated, true)
 })
 
 test('worker rejects version, replay, wrong binding, non-NLA and out-of-bound metadata before installing', { skip: !artifacts, timeout: 30_000 }, async () => {
@@ -158,7 +262,7 @@ test('actual activation wait wakes on peer input and stops before proof', { skip
             assert.equal(offered[0], 0x30)
             const before = offered.length
             await input.write(Uint8Array.of(0x30, 5, 0xa0, 3, 2, 1, version))
-            input.finishInput()
+            // The bytes alone must wake activation while the input is still open.
             assert.equal((await exited).code, 1)
             assert.equal(Atomics.load(state, 6), error, `CredSSP version ${version}`)
             assert.equal(offered.length, before)

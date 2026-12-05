@@ -1,9 +1,14 @@
 //! Opt-in v1 transport for one worker attached to an accepted native attempt.
 
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, AsyncWriteExt};
+use std::io;
+
+use tokio::io::{copy, split, AsyncRead, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
-use super::{Attempt, CertificateDecision, DesktopTls, Error, VerifiedPeer};
+use super::{
+    Attempt, CertificateDecision, DesktopCertificate, DesktopStream, DesktopTls, Error,
+    VerifiedPeer,
+};
 
 const VERSION: u8 = 1;
 const MAX_KEY: usize = 1024;
@@ -20,13 +25,21 @@ pub(super) struct CredentialScope {
 /// The callback receives the captured scope with the native certificate. Its
 /// response can settle only this request, and must refer to that same scope.
 pub(super) struct WorkerPolicy {
-    pub(super) scope: CredentialScope,
-    pub(super) decision: CertificateDecision,
+    scope: CredentialScope,
+    decision: CertificateDecision,
 }
 
 impl WorkerPolicy {
+    pub(super) fn scope(&self) -> &CredentialScope {
+        &self.scope
+    }
+
+    pub(super) fn certificate(&self) -> &DesktopCertificate {
+        &self.decision.certificate
+    }
+
     pub(super) fn reply(self, scope: &CredentialScope, decision: Result<(), String>) -> bool {
-        let decision = if *scope == self.scope {
+        let decision = if scope == &self.scope {
             decision
         } else {
             Err("FreeRDP credential scope mismatch".into())
@@ -60,14 +73,41 @@ impl Attempt {
                     &accepted.public_key,
                 )
                 .await?;
-                copy_bidirectional(&mut worker, &mut accepted.stream)
+                relay(worker, &mut accepted.stream)
                     .await
-                    .map_err(|_| Error::Transport)?;
-                Ok(())
+                    .map_err(|_| Error::Transport)
             },
         )
         .await
     }
+}
+
+async fn relay(
+    worker: impl AsyncRead + AsyncWrite + Unpin,
+    peer: &mut DesktopStream,
+) -> io::Result<()> {
+    let (worker_read, worker_write) = split(worker);
+    let (peer_read, peer_write) = split(peer);
+    let worker_output = copy_and_shutdown(worker_read, peer_write);
+    tokio::pin!(worker_output);
+    tokio::select! {
+        biased;
+        // Worker EOF ends the relay once its final bytes reach the peer.
+        result = &mut worker_output => result,
+        result = copy_and_shutdown(peer_read, worker_write) => {
+            result?;
+            // Peer EOF closes worker input. The worker can still finish writing.
+            worker_output.await
+        }
+    }
+}
+
+async fn copy_and_shutdown(
+    mut source: impl AsyncRead + Unpin,
+    mut destination: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    copy(&mut source, &mut destination).await?;
+    destination.shutdown().await
 }
 
 async fn start(

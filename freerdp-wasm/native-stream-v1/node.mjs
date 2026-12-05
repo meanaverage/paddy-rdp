@@ -59,31 +59,46 @@ export async function startWorker (directory) {
     }
 }
 
-async function relay () {
-    const { worker, input, output, state, exited, key } = await startWorker(process.argv[2])
+export async function relay (owner, start, deliver) {
+    const chunks = owner[Symbol.asyncIterator]()
+    const first = await chunks.next()
+    if (first.done) return { cancelled: true }
+
+    const { worker, input, output, state, exited, key } = await start()
     const receive = async () => {
-        for await (const slab of process.stdin) {
-            if (!await input.write(slab)) break
+        if (!await input.write(first.value)) return
+        for await (const slab of chunks) {
+            if (!await input.write(slab)) return
         }
-        input.finishInput()
+        input.finish()
     }
-    const deliver = bytes => new Promise((resolve, reject) => {
-        process.stdout.write(bytes, error => error ? reject(error) : resolve())
-    })
     try {
+        const incoming = receive()
         worker.postMessage({ type: 'start' })
+        const outgoing = output.drain(deliver)
+        const completed = exited.then(async report => {
+            output.finish()
+            await outgoing
+            return report
+        })
         const { code, active } = await Promise.race([
-            exited,
-            receive().then(() => exited),
-            output.drain(deliver).then(() => exited),
+            completed,
+            incoming.then(() => completed),
+            outgoing.then(() => completed),
         ])
-        console.error(JSON.stringify({ code, active, state: [...state], key: Buffer.from(key()).toString('hex') }))
+        return { code, active, state: [...state], key: Buffer.from(key()).toString('hex') }
     } finally {
-        process.stdin.destroy()
+        owner.destroy()
         input.close()
         output.close()
         await worker.terminate()
     }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) await relay()
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+    const deliver = bytes => new Promise((resolve, reject) => {
+        process.stdout.write(bytes, error => error ? reject(error) : resolve())
+    })
+    const report = await relay(process.stdin, () => startWorker(process.argv[2]), deliver)
+    console.error(JSON.stringify(report))
+}
