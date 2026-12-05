@@ -1,0 +1,203 @@
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -19,7 +19,9 @@
+     pkg_check_modules(FREERDP REQUIRED IMPORTED_TARGET freerdp3>=3.17 freerdp-client3 winpr3)
+     set(TRD_LIBRARIES PkgConfig::FREERDP)
+ endif()
+-add_executable(tabby-freerdp main.c)
++add_executable(tabby-freerdp paddy-native-stream-v1.c)
++target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/libfreerdp)
++target_link_options(tabby-freerdp PRIVATE "-Wl,--wrap=socket")
+ if(FREERDP_SOURCE_DIR)
+     target_include_directories(tabby-freerdp PRIVATE ${FREERDP_SOURCE_DIR}/include
+         ${CMAKE_CURRENT_BINARY_DIR}/freerdp/include ${FREERDP_SOURCE_DIR}/winpr/include
+diff --git a/scripts/build-freerdp-wasm.mjs b/scripts/build-freerdp-wasm.mjs
+--- a/scripts/build-freerdp-wasm.mjs
++++ b/scripts/build-freerdp-wasm.mjs
+@@ -47,6 +47,8 @@
+ configure('zlib', zlib, ['-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_TESTING=OFF'])
+ const sourceDir = await source('freerdp', freerdp, `freerdp-${freerdp.version}.tar.gz`)
+ run('git', ['apply', '--directory=.qa/freerdp-wasm/freerdp', railPatch])
++const adapterPatch = 'native/patches/native-stream-v1.patch'
++run('git', ['apply', '--directory=.qa/freerdp-wasm/freerdp', adapterPatch])
+ const build = configure('freerdp', join(root, 'native'), [`-DFREERDP_SOURCE_DIR=${sourceDir}`, `-DOPENSSL_ROOT_DIR=${prefix}`])
+ const destination = join(root, 'wasm/freerdp')
+ rmSync(destination, { recursive: true, force: true })
+@@ -60,7 +62,8 @@
+ const unicode = readFileSync(join(sourceDir, 'winpr/libwinpr/crt/unicode_builtin.c'), 'utf8').match(/^\/\*[\s\S]*?\*\//)?.[0]
+ if (!unicode?.includes('Unicode, Inc.')) throw new Error('Review the Unicode license')
+ writeFileSync(join(destination, 'licenses/Unicode-NOTICE'), unicode + '\n')
+-const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs', railPatch]
++const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs', railPatch, adapterPatch,
++    ...['connection.c', 'freerdp.c', 'nego.c', 'transport.c', 'transport.h'].map(name => `.qa/freerdp-wasm/freerdp/libfreerdp/core/${name}`)]
+ const files = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)])
+ writeFileSync(join(destination, 'BUILD.json'), JSON.stringify({ freerdp, toolchain: pins, buildSources: Object.fromEntries(sources.map(p => [p, hash(join(root, p))])),
+     files: files(destination).filter(p => !p.endsWith('BUILD.json')).map(p => ({ path: p.slice(destination.length + 1), sha256: hash(p) })) }, null, 2) + '\n')
+diff --git a/native/patches/native-stream-v1.patch b/native/patches/native-stream-v1.patch
+new file mode 100644
+--- /dev/null
++++ b/native/patches/native-stream-v1.patch
+@@ -0,0 +1,162 @@
++diff --git a/libfreerdp/core/transport.h b/libfreerdp/core/transport.h
++--- a/libfreerdp/core/transport.h
+++++ b/libfreerdp/core/transport.h
++@@ -99,6 +99,13 @@
++ WINPR_ATTR_NODISCARD
++ FREERDP_LOCAL BOOL transport_attach_layer(rdpTransport* transport, rdpTransportLayer* layer);
++
+++/* Adopt the plaintext end of a TLS stream authenticated by the native owner. */
+++#define NATIVE_CONFIRM_SIZE 19
+++WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL transport_adopt_native(
+++    rdpTransport* transport, rdpTransportLayer* layer, const BYTE confirm[NATIVE_CONFIRM_SIZE]);
+++FREERDP_LOCAL const BYTE* transport_native_confirm(const rdpTransport* transport);
+++FREERDP_LOCAL int transport_wait_native_read(rdpTransport* transport, DWORD timeout);
+++
++ FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
++
++ WINPR_ATTR_NODISCARD
++diff --git a/libfreerdp/core/transport.c b/libfreerdp/core/transport.c
++--- a/libfreerdp/core/transport.c
+++++ b/libfreerdp/core/transport.c
++@@ -69,6 +69,8 @@
++ {
++ 	TRANSPORT_LAYER layer;
++ 	BIO* frontBio;
+++	BOOL nativeAccepted;
+++	BYTE nativeConfirm[NATIVE_CONFIRM_SIZE];
++ 	rdpRdg* rdg;
++ 	rdpTsg* tsg;
++ 	rdpWst* wst;
++@@ -410,7 +412,8 @@
++ 	rdp = context->rdp;
++ 	WINPR_ASSERT(rdp);
++
++-	if (!transport_connect_tls(transport))
+++	/* The attached BIO already carries plaintext from the authenticated native TLS stream. */
+++	if (!transport->nativeAccepted && !transport_connect_tls(transport))
++ 		return FALSE;
++
++ 	if (!settings->Authentication)
++@@ -1728,6 +1731,32 @@
++ 	return FALSE;
++ }
++
+++BOOL transport_adopt_native(rdpTransport* transport, rdpTransportLayer* layer,
+++                            const BYTE confirm[NATIVE_CONFIRM_SIZE])
+++{
+++	if (transport->frontBio || transport->nativeAccepted)
+++		return FALSE;
+++	BIO* bio = BIO_new(BIO_s_transport_layer());
+++	if (!bio)
+++		return FALSE;
+++	BIO_set_data(bio, layer);
+++	transport->frontBio = bio;
+++	transport->layer = TRANSPORT_LAYER_TLS;
+++	memcpy(transport->nativeConfirm, confirm, NATIVE_CONFIRM_SIZE);
+++	transport->nativeAccepted = TRUE;
+++	return TRUE;
+++}
+++
+++const BYTE* transport_native_confirm(const rdpTransport* transport)
+++{
+++	return transport->nativeAccepted ? transport->nativeConfirm : nullptr;
+++}
+++
+++int transport_wait_native_read(rdpTransport* transport, DWORD timeout)
+++{
+++	return (int)BIO_wait_read(transport->frontBio, (int)MIN(INT_MAX, timeout));
+++}
+++
++ void transport_set_gateway_enabled(rdpTransport* transport, BOOL GatewayEnabled)
++ {
++ 	WINPR_ASSERT(transport);
++@@ -1798,6 +1827,7 @@
++ 	}
++
++ 	transport->frontBio = nullptr;
+++	transport->nativeAccepted = FALSE;
++ 	transport->layer = TRANSPORT_LAYER_TCP;
++ 	transport->earlyUserAuth = FALSE;
++ 	LeaveCriticalSection(&(transport->WriteLock));
++@@ -2216,6 +2246,11 @@
++ 			status = 1;
++ 			break;
++
+++		case BIO_C_WRITE_BLOCKED:
+++			/* This BIO writes directly to its layer and has nothing to flush. */
+++			status = 0;
+++			break;
+++
++ 		case BIO_C_WAIT_READ:
++ 		{
++ 			int timeout = (int)arg1;
++diff --git a/libfreerdp/core/nego.c b/libfreerdp/core/nego.c
++--- a/libfreerdp/core/nego.c
+++++ b/libfreerdp/core/nego.c
++@@ -172,7 +172,20 @@
++ 	settings = context->settings;
++ 	WINPR_ASSERT(settings);
++
++-	if (nego_get_state(nego) == NEGO_STATE_INITIAL)
+++	const BYTE* confirm = transport_native_confirm(nego->transport);
+++	if (confirm)
+++	{
+++		wStream view = WINPR_C_ARRAY_INIT;
+++		Stream_StaticConstInit(&view, confirm, NATIVE_CONFIRM_SIZE);
+++		if (nego_recv(nego->transport, &view, nego) < 0 ||
+++		    nego_get_state(nego) != NEGO_STATE_FINAL ||
+++		    (nego->SelectedProtocol != PROTOCOL_HYBRID &&
+++		     nego->SelectedProtocol != PROTOCOL_HYBRID_EX))
+++			return FALSE;
+++		nego->TcpConnected = TRUE;
+++		nego->RequestedProtocols = PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX;
+++	}
+++	else if (nego_get_state(nego) == NEGO_STATE_INITIAL)
++ 	{
++ 		if (nego->EnabledProtocols[PROTOCOL_RDSAAD])
++ 		{
++@@ -274,7 +287,7 @@
++ 	{
++ 		nego_set_state(nego, NEGO_STATE_FINAL);
++ 	}
++-	else
+++	else if (!confirm)
++ 	{
++ 		do
++ 		{
++diff --git a/libfreerdp/core/freerdp.c b/libfreerdp/core/freerdp.c
++--- a/libfreerdp/core/freerdp.c
+++++ b/libfreerdp/core/freerdp.c
++@@ -232,7 +232,8 @@
++ 	else
++ 	{
++ 		status2 = CHANNEL_RC_OK;
++-		if (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
+++		if (!transport_native_confirm(rdp->transport) &&
+++		    freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
++ 			status = freerdp_reconnect(instance);
++ 		else
++ 			goto freerdp_connect_finally;
++diff --git a/libfreerdp/core/connection.c b/libfreerdp/core/connection.c
++--- a/libfreerdp/core/connection.c
+++++ b/libfreerdp/core/connection.c
++@@ -250,6 +250,19 @@
++
++ 	for (; (now < dueDate) && !timedout; now = GetTickCount64())
++ 	{
+++		/* The adopted stream is the only source of network readiness. Its owner
+++		 * signals bytes or revocation on the shared ring without a socket handle. */
+++		if (transport_native_confirm(rdp->transport))
+++		{
+++			const int ready = transport_wait_native_read(rdp->transport, (DWORD)(dueDate - now));
+++			if (ready < 0 || (ready > 0 && rdp_check_fds(rdp) < 0))
+++				return FALSE;
+++			if (!ready)
+++				break;
+++			if (rdp_is_active_state(rdp))
+++				return TRUE;
+++			continue;
+++		}
++ 		HANDLE events[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
++ 		DWORD wstatus = 0;
++ 		DWORD nevents = freerdp_get_event_handles(rdp->context, events, ARRAYSIZE(events));

@@ -318,5 +318,7 @@ fn credssp_public_key(leaf: &rustls::pki_types::CertificateDer<'_>) -> Option<Ve
     Some(bytes.to_vec())
 }
 
+mod native_worker;
+
 #[cfg(test)]
 mod tests;
