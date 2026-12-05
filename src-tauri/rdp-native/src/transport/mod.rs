@@ -9,7 +9,7 @@
 //! Shared folders live beside it (drives.rs). Streaming downloads use the page-owned file bridge in files.rs.
 //! These commands are bundled with the built-in Remote Desktop plugin.
 mod drives;
-// The private transport driver stays gated on the peer-trust bridge.
+// The private transport driver stays gated on the host-owned FreeRDP TLS adapter.
 #[allow(dead_code)]
 mod free_rdp;
 mod gateway;
@@ -128,6 +128,21 @@ pub enum ProxyEvent {
 
 type Answer = Result<serde_json::Value, String>;
 
+#[derive(Debug, PartialEq, Eq)]
+struct DesktopCertificate {
+    fingerprint: String,
+    valid: bool,
+    reason: String,
+    without_nla: bool,
+}
+
+impl DesktopCertificate {
+    fn into_event(self, request: u32) -> ProxyEvent {
+        let Self { fingerprint, valid, reason, without_nla } = self;
+        ProxyEvent::Certificate { request, fingerprint, valid, reason, without_nla }
+    }
+}
+
 struct Proxy {
     token: String,
     autologon: bool,
@@ -199,7 +214,8 @@ impl Proxy {
 
     /// The page's verdict on the certificate: Err with its reason to refuse it.
     async fn check_certificate(&self, fingerprint: String, valid: bool, reason: String, without_nla: bool) -> Result<(), String> {
-        self.ask(|request| ProxyEvent::Certificate { request, fingerprint, valid, reason, without_nla }).await.map(|_| ())
+        let certificate = DesktopCertificate { fingerprint, valid, reason, without_nla };
+        self.ask(|request| certificate.into_event(request)).await.map(|_| ())
     }
 }
 

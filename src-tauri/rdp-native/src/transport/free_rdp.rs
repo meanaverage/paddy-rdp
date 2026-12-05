@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use super::{gateway, PageReceipt, Proxies, ProxyTable, SshPage, Upstream};
 
+mod peer_trust;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Revocation {
     Stopped,
@@ -23,6 +25,12 @@ enum Error {
     WrongPeer,
     Revoked(Revocation),
     Transport,
+    HandshakeTimedOut,
+    WithoutNla,
+    Tls(String),
+    MissingPeerKey,
+    CertificateRefused(String),
+    PolicyClosed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +190,16 @@ struct Pane {
 
 type Generation = watch::Receiver<Option<Revocation>>;
 
+fn while_live<T>(generation: &Generation, apply: impl FnOnce() -> T) -> Result<T, Revocation> {
+    // Keep the read guard through the transition so revocation and handoff have a defined order.
+    let revoked = generation.borrow();
+    match *revoked {
+        Some(reason) => Err(reason),
+        None if generation.has_changed().is_err() => Err(Revocation::PageRetired),
+        None => Ok(apply()),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Attempts(HashMap<Pane, watch::Sender<Option<Revocation>>>);
 
@@ -276,16 +294,11 @@ impl Registration {
         apply: impl FnOnce(&Generation) -> Result<T, FreeRdpViewRefusal>,
     ) -> Result<T, FreeRdpViewRefusal> {
         let generation = &self.0.generation;
-        // Keep the read guard through the transition, so a concurrent revocation cannot
-        // publish between the liveness check and the attachment update.
-        let revoked = generation.borrow();
-        match *revoked {
-            Some(Revocation::Stopped) => Err(FreeRdpViewRefusal::Stopped),
-            Some(Revocation::Replaced) => Err(FreeRdpViewRefusal::Replaced),
-            Some(Revocation::PageRetired) => Err(FreeRdpViewRefusal::PageRetired),
-            None if generation.has_changed().is_err() => Err(FreeRdpViewRefusal::PageRetired),
-            None => apply(generation),
-        }
+        while_live(generation, || apply(generation)).map_err(|reason| match reason {
+            Revocation::Stopped => FreeRdpViewRefusal::Stopped,
+            Revocation::Replaced => FreeRdpViewRefusal::Replaced,
+            Revocation::PageRetired => FreeRdpViewRefusal::PageRetired,
+        })?
     }
 }
 
