@@ -9,7 +9,7 @@
 //! Shared folders live beside it (drives.rs). Streaming downloads use the page-owned file bridge in files.rs.
 //! These commands are bundled with the built-in Remote Desktop plugin.
 mod drives;
-// The isolated-view and peer-trust bridges must be wired before dispatch can start a FreeRDP attempt.
+// The private transport driver stays gated on the peer-trust bridge.
 #[allow(dead_code)]
 mod free_rdp;
 mod gateway;
@@ -18,6 +18,9 @@ mod ntlm;
 mod ownership_tests;
 
 pub use drives::*;
+pub use free_rdp::{
+    FreeRdpChildBinding, FreeRdpNativeChild, FreeRdpPageReceipt, FreeRdpViewLease, FreeRdpViewRefusal,
+};
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -240,6 +243,17 @@ impl ProxyTable {
 pub struct Proxies {
     next: AtomicU32,
     table: Arc<Mutex<ProxyTable>>,
+}
+
+impl Drop for Proxies {
+    fn drop(&mut self) {
+        // A pending stop can still hold the table after managed state shuts down.
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.free_rdp.retire_all();
+    }
 }
 
 struct PageReceipt {

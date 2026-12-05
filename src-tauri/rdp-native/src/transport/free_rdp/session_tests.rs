@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::future::{pending, ready};
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -285,7 +286,7 @@ async fn opaque_origin_does_not_replace_the_registered_attempt() {
     );
     assert_eq!(
         candidate.err(),
-        Some(Error::OpaqueOrigin),
+        Some(FreeRdpViewRefusal::OpaqueOrigin),
         "opaque isolated origin"
     );
     assert_eq!(finish(active).await, Ok(()));
@@ -306,7 +307,7 @@ async fn retired_page_receipt_cannot_register_over_a_reused_label() {
     );
     assert_eq!(
         candidate.err(),
-        Some(Error::PageRetired),
+        Some(FreeRdpViewRefusal::PageRetired),
         "stale workspace receipt"
     );
     assert_eq!(finish(current).await, Ok(()));
@@ -578,5 +579,162 @@ async fn terminal_paths_release_the_registration() {
     assert!(
         proxies.table.lock().unwrap().free_rdp.0.is_empty(),
         "dropped future released the slot"
+    );
+}
+
+#[test]
+fn dropping_the_view_lease_releases_its_slot_with_a_callback_still_queued() {
+    let proxies = Proxies::default();
+    let mut lease = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &ORIGIN.parse().unwrap())
+        .unwrap();
+    let callback = lease.bind_child(FreeRdpNativeChild::mint()).unwrap();
+
+    drop(lease);
+    assert_eq!(
+        *callback.generation.borrow(),
+        Some(Revocation::Stopped),
+        "the callback observes disposal of its own attempt"
+    );
+    assert!(
+        proxies.table.lock().unwrap().free_rdp.0.is_empty(),
+        "dropping the lease releases its slot"
+    );
+}
+
+#[test]
+fn owner_reset_removes_exactly_its_view_slots() {
+    let proxies = Proxies::default();
+    let origin = ORIGIN.parse().unwrap();
+    let first = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &origin)
+        .unwrap();
+    let second = proxies
+        .capture_free_rdp_page("main")
+        .register(Uuid::from_u128(72), &origin)
+        .unwrap();
+    let sibling = proxies
+        .capture_free_rdp_page("main-2")
+        .register(PANE, &origin)
+        .unwrap();
+
+    proxies.reset("main");
+
+    let slots: HashSet<_> = proxies
+        .table
+        .lock()
+        .unwrap()
+        .free_rdp
+        .0
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        !slots.contains(&first.registration.0.pane),
+        "reset removes the first pane slot"
+    );
+    assert!(
+        !slots.contains(&second.registration.0.pane),
+        "reset removes the second pane slot"
+    );
+    assert_eq!(slots.len(), 1, "only the sibling workspace slot remains");
+    assert!(slots.contains(&sibling.registration.0.pane));
+}
+
+#[test]
+fn shutdown_retires_views_while_a_stop_holds_the_table() {
+    let proxies = Proxies::default();
+    let origin = ORIGIN.parse().unwrap();
+    let mut first = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &origin)
+        .unwrap();
+    let mut second = proxies
+        .capture_free_rdp_page("main-2")
+        .register(PANE, &origin)
+        .unwrap();
+    let first_child = FreeRdpNativeChild::mint();
+    let first_binding = first.bind_child(first_child.clone()).unwrap();
+    let second_child = FreeRdpNativeChild::mint();
+    let second_binding = second.bind_child(second_child.clone()).unwrap();
+    // Hold the same strong reference that Stop::stop takes before locking the table.
+    let table = first.registration.0.table.upgrade().unwrap();
+
+    drop(proxies);
+
+    assert_eq!(
+        first.ready(&first_binding, &first_child, &origin),
+        Err(FreeRdpViewRefusal::PageRetired),
+        "shutdown retires the first lease even while the table stays alive"
+    );
+    assert_eq!(
+        second.ready(&second_binding, &second_child, &origin),
+        Err(FreeRdpViewRefusal::PageRetired),
+        "shutdown retires the lease in the other workspace too"
+    );
+    assert!(
+        table.lock().unwrap().free_rdp.0.is_empty(),
+        "shutdown removes all view slots from the retained table"
+    );
+    for binding in [&first_binding, &second_binding] {
+        assert_eq!(
+            *binding.generation.borrow(),
+            Some(Revocation::PageRetired),
+            "shutdown publishes retirement before each sender drops"
+        );
+    }
+}
+
+#[test]
+fn shutdown_retires_views_even_if_the_table_is_poisoned() {
+    let proxies = Proxies::default();
+    let origin = ORIGIN.parse().unwrap();
+    let mut lease = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &origin)
+        .unwrap();
+    let child = FreeRdpNativeChild::mint();
+    let binding = lease.bind_child(child.clone()).unwrap();
+    let table = lease.registration.0.table.upgrade().unwrap();
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = table.lock().unwrap();
+        panic!("fixture poisons the table lock");
+    });
+
+    drop(proxies);
+
+    assert_eq!(
+        lease.ready(&binding, &child, &origin),
+        Err(FreeRdpViewRefusal::PageRetired),
+        "shutdown still publishes retirement after a table lock is poisoned"
+    );
+}
+
+#[test]
+fn readiness_refuses_a_closed_channel_without_a_published_reason() {
+    let proxies = Proxies::default();
+    let origin = ORIGIN.parse().unwrap();
+    let mut lease = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &origin)
+        .unwrap();
+    let child = FreeRdpNativeChild::mint();
+    let binding = lease.bind_child(child.clone()).unwrap();
+    let sender = proxies
+        .table
+        .lock()
+        .unwrap()
+        .free_rdp
+        .0
+        .remove(&lease.registration.0.pane)
+        .unwrap();
+    drop(sender);
+
+    assert_eq!(
+        lease.ready(&binding, &child, &origin),
+        Err(FreeRdpViewRefusal::PageRetired),
+        "a bare channel close retires the lease"
     );
 }
