@@ -1,0 +1,116 @@
+# FreeRDP browser-worker build
+
+The FreeRDP and WinPR 3.34.1 assets in Tabby RDP v0.7.0 initialize in a dedicated
+browser worker in an isolated origin. Their launcher includes a browser-worker path.
+Tabby's separate IPC and socket adapter depends on Node and Electron.
+
+## Released assets
+
+Fetch the release into a private scratch directory outside the component checkout.
+
+```sh
+scratch=$(mktemp -d)
+git init -q "$scratch/tabby-rdp"
+git -C "$scratch/tabby-rdp" fetch --depth=1 https://github.com/meanaverage/tabby-rdp.git refs/tags/v0.7.0
+git -C "$scratch/tabby-rdp" checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
+```
+
+Use the files in `$scratch/tabby-rdp/wasm/freerdp` and retain the `BUILD.json` manifest
+and all six notices under `licenses/`. Retain the release's top-level MIT license
+with the client assets.
+
+| Released file | SHA-256 |
+| --- | --- |
+| `tabby-freerdp.js` | `e97a65023f8d8cf98181c14d680b20f1ccc950c039a3031e2f6e33727015b197` |
+| `tabby-freerdp.wasm` | `5dfde6944404d9ea2773f82c96a5fea1b47851d3dfd977f4fed6c46e09f7d33d` |
+| `BUILD.json` | `15775f6b133f42193ce26dc8c59809c44e579c3b3ee5fa295c0f8c49caee7e71` |
+
+## Browser-only rebuild
+
+The fallback build uses the pinned Tabby RDP sources and recipe with the
+Emscripten JavaScript target set to `worker`. It retains the release's
+FreeRDP patch, compile options, pinned libraries and IPC ABI.
+
+Use Git, Node 24 or newer, Python 3, CMake and Ninja. Set up the pinned emsdk
+in the same scratch directory.
+
+```sh
+git init -q "$scratch/emsdk"
+git -C "$scratch/emsdk" fetch --depth=1 https://github.com/emscripten-core/emsdk.git 35ff8a6d150541276abbc6bae512ca90bcfbe220
+git -C "$scratch/emsdk" checkout --detach FETCH_HEAD
+EM_CONFIG="$scratch/emsdk/.emscripten" "$scratch/emsdk/emsdk" install 6.0.12
+EM_CONFIG="$scratch/emsdk/.emscripten" "$scratch/emsdk/emsdk" activate 6.0.12
+```
+
+Download the three archives. The build verifies each against the release pins.
+
+```sh
+mkdir "$scratch/archives"
+curl -fL https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.34.1 \
+    -o "$scratch/archives/freerdp-3.34.1.tar.gz"
+curl -fL https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.3.3.tar.gz \
+    -o "$scratch/archives/libressl-4.3.3.tar.gz"
+curl -fL https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2 \
+    -o "$scratch/archives/zlib-1.3.2.tar.gz"
+node freerdp-wasm/build.mjs "$scratch/tabby-rdp" "$scratch/emsdk" "$scratch/archives" "$scratch/build"
+```
+
+The fresh build directory receives `wasm/freerdp/` with the Worker JavaScript, Wasm, notices
+and `BUILD.json`. The manifest records the release, library pins, effective build sources,
+and artifact hashes. Build output stays outside the component's packaged assets.
+
+## Isolated worker check
+
+Run the fixture with a built Paddy bundle through the host checkout's guarded
+private-copy launcher. Set `bundle`, `component`, and `scratch` to absolute paths.
+Run the command from the host checkout. To check the browser-only rebuild, use
+`$scratch/build/wasm/freerdp` as the artifact directory.
+
+```sh
+node scripts/check-copy.mjs run "$bundle" -- \
+    node "$component/freerdp-wasm/fixture/check.mjs" \
+    "$scratch/tabby-rdp/wasm/freerdp" "$PWD/scripts/check-copy.mjs"
+```
+
+The fixture serves only its own files on loopback and opens an isolated Browser
+pane. It loads the worker, submits the eight-byte non-start frame directly to
+the IPC input ring and verifies that native code consumes the entire frame,
+returns exit status 2 and leaves the output ring empty. It observes termination
+requests for all pool workers before terminating the outer worker and closing the
+fixture server. The check needs no credentials or RDP session.
+
+The build creates 16 pool workers at startup inside one dedicated engine worker,
+with 128 MiB of initial shared Wasm memory, a 1 GiB configured maximum and two
+1 MiB IPC rings. The local check covers initialization, input acknowledgement
+and cleanup in macOS WKWebView. RDP connections and other platforms require
+separate checks.
+
+### Bounded session check
+
+Use the same guarded command with `--bounded` after the launcher path. This mode
+holds the release reader until the input ring is full, sends the last five
+bytes as the reader returns capacity, and closes both rings while the reader
+waits for another command. It never submits a start command, credentials or a
+destination. Success means the release consumes all 1,048,581 bytes, emits no
+output, cooperatively exits and requests termination of the 16 pool workers.
+The fixture parks a control on the drained input write cursor and requires the
+detach notification to wake it. The release reader's exit is checked separately
+because its futex wait retries. Both rings must retain their detached cursors
+and close flags through exit. The fixture then terminates its outer worker.
+
+A synthetic producer exercises output credit separately. It fills the real
+output ring across cursor wrap, stalls until its first 64 KiB slab is accepted
+and keeps a second slab outstanding across detach. The successor gets its own
+bytes and rejects the retired credit. No native server output is involved in
+this part of the check.
+
+`fixture/session.mjs` uses one authoritative generation and at most one
+64 KiB slab in flight per direction in addition to the two 1 MiB rings.
+`Atomics.waitAsync` arms waits on the peer's cursors. Publishing a cursor or
+closing the rings wakes the corresponding waiters without polling. Run the
+portable cursor, generation and credit checks with
+`node --test freerdp-wasm/fixture/session.test.mjs`.
+
+The check covers IPC backpressure and cooperative teardown in the isolated
+macOS WebKit fixture. Live RDP negotiation, native ownership, certificate
+decisions, transport backpressure and memory growth require separate checks.
