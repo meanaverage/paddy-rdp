@@ -1,23 +1,157 @@
-diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
-index 078edcf..7d27b38 100644
---- a/crates/ironrdp-web/src/clipboard.rs
-+++ b/crates/ironrdp-web/src/clipboard.rs
-@@ -79,8 +79,12 @@ impl WasmClipboardMessageProxy {
+diff --git a/crates/ironrdp-cliprdr/src/backend.rs b/crates/ironrdp-cliprdr/src/backend.rs
+index d20b49eeee116fb64ca3cec70e34ec2b91b41001..56762d0fd38cbe9f47bb59c43aae1df4cdf4bed2 100644
+--- a/crates/ironrdp-cliprdr/src/backend.rs
++++ b/crates/ironrdp-cliprdr/src/backend.rs
+@@ -142,6 +142,12 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
+     /// set to `true`.
+     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>);
 
-     /// Send messages which require action on CLIPRDR SVC
-     pub(crate) fn send_cliprdr_message(&self, message: ClipboardMessage) {
--        if self.tx.unbounded_send(RdpInputEvent::Cliprdr(message)).is_err() {
--            error!("Failed to send os clipboard message, receiver is closed");
-+        self.send_offer_message(message, None);
++    /// Receives format data with the caller's request ID when one was supplied by
++    /// [`crate::Cliprdr::initiate_paste_with_request_id`].
++    fn on_format_data_response_for_request(&mut self, response: FormatDataResponse<'_>, _request_id: u64) {
++        self.on_format_data_response(response);
 +    }
 +
+     /// Processes remote's request to send file contents.
+     ///
+     /// Called by [crate::Cliprdr] when server requests file contents to be copied from the client
+diff --git a/crates/ironrdp-cliprdr/src/lib.rs b/crates/ironrdp-cliprdr/src/lib.rs
+index ce58ffc8105b6ea725293abc38383b10b04f7aca..39e3d5d0e2663049f180805822306f2dcc9e300e 100644
+--- a/crates/ironrdp-cliprdr/src/lib.rs
++++ b/crates/ironrdp-cliprdr/src/lib.rs
+@@ -19,7 +19,7 @@ use ironrdp_svc::{
+ use pdu::{
+     Capabilities, ClientTemporaryDirectory, ClipboardFormat, ClipboardFormatId, ClipboardFormatName,
+     ClipboardGeneralCapabilityFlags, ClipboardPdu, ClipboardProtocolVersion, FileContentsFlags, FileContentsRequest,
+-    FileContentsResponse, FileDescriptor, FormatDataRequest, FormatListResponse, LockDataId, OwnedFormatDataResponse,
++    FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, FormatListResponse, LockDataId, OwnedFormatDataResponse,
+     PackedFileList,
+ };
+ use tracing::{debug, error, trace, warn};
+@@ -46,6 +46,7 @@ struct PendingFormatDataRequest {
+     /// response is classified by what was requested, not by the state at
+     /// response time.
+     is_file_list: bool,
++    request_id: Option<u64>,
+ }
+
+ /// [MS-RDPECLIP] 2.2.5.3 / 2.2.5.4 - Tracks state of a file contents transfer
+@@ -1006,25 +1007,43 @@ impl<R: Role> Cliprdr<R> {
+     /// [`FormatDataResponse`] for this paste instead — not an error, which
+     /// embedders commonly propagate out of the session loop.
+     pub fn initiate_paste(&mut self, requested_format: ClipboardFormatId) -> PduResult<CliprdrSvcMessages<R>> {
++        self.initiate_paste_inner(requested_format, None)
++    }
++
++    /// Requests clipboard data and keeps a caller-supplied ID alongside the pending request.
++    /// File list responses keep their separate delivery and locking path.
++    pub fn initiate_paste_with_request_id(
++        &mut self,
++        requested_format: ClipboardFormatId,
++        request_id: u64,
++    ) -> PduResult<CliprdrSvcMessages<R>> {
++        self.initiate_paste_inner(requested_format, Some(request_id))
++    }
++
++    fn initiate_paste_inner(
++        &mut self,
++        requested_format: ClipboardFormatId,
++        request_id: Option<u64>,
++    ) -> PduResult<CliprdrSvcMessages<R>> {
+         self.require_ready("initiate_paste")?;
+
++        let is_file_list = Some(requested_format) == self.remote_file_list_format_id;
++        let request_id = if is_file_list { None } else { request_id };
+         if self.pending_format_data_requests.len() >= MAX_PENDING_FORMAT_DATA_REQUESTS {
+             warn!(
+                 pending = self.pending_format_data_requests.len(),
+                 format_id = ?requested_format,
+                 "Not sending paste: too many unanswered format data requests; failing it locally"
+             );
+-            self.backend
+-                .on_format_data_response(OwnedFormatDataResponse::new_error());
++            self.deliver_format_data_response(OwnedFormatDataResponse::new_error(), request_id);
+             return Ok(Vec::new().into());
+         }
+
+         // When user initiates paste, send format data request to server, and expect to
+         // receive response with contents via `FormatDataResponse` PDU.
+         // Track the request so we can correlate the response correctly.
+-        let is_file_list = Some(requested_format) == self.remote_file_list_format_id;
+         self.pending_format_data_requests
+-            .push_back(PendingFormatDataRequest { is_file_list });
++            .push_back(PendingFormatDataRequest { is_file_list, request_id });
+
+         if is_file_list {
+             trace!(format_id = ?requested_format, "User initiated paste for FileGroupDescriptorW");
+@@ -1037,6 +1056,14 @@ impl<R: Role> Cliprdr<R> {
+         Ok(vec![into_cliprdr_message(pdu)].into())
+     }
+
++    fn deliver_format_data_response(&mut self, response: FormatDataResponse<'_>, request_id: Option<u64>) {
++        if let Some(request_id) = request_id {
++            self.backend.on_format_data_response_for_request(response, request_id);
++        } else {
++            self.backend.on_format_data_response(response);
++        }
++    }
++
+     /// Generates the next unique clip_data_id for lock operations.
+     ///
+     /// Per [MS-RDPECLIP] 3.1.5.3.1, the clipDataId must uniquely identify
+@@ -1916,12 +1943,9 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+                 // Correlate this response with the oldest unanswered FormatDataRequest.
+                 // Only intercept as a file list if the request was for the file list format;
+                 // forward all other responses (text, images, etc.) to the backend.
+-                let is_file_list_response = self
+-                    .pending_format_data_requests
+-                    .pop_front()
+-                    .is_some_and(|request| request.is_file_list);
++                let pending = self.pending_format_data_requests.pop_front();
+
+-                if is_file_list_response {
++                if pending.is_some_and(|request| request.is_file_list) {
+                     if response.is_error() {
+                         warn!("FileGroupDescriptorW request failed");
+                         self.backend.on_format_data_response(response);
+@@ -2015,8 +2039,7 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+                         }
+                     }
+                 } else {
+-                    // Forward other format data responses to backend
+-                    self.backend.on_format_data_response(response);
++                    self.deliver_format_data_response(response, pending.and_then(|request| request.request_id));
+                     Ok(Vec::new())
+                 }
+             }
+diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
+index 078edcfd39b6fd7e79f6da7d6b5e7e29aa2534a5..c4d68d623ac83aa2b2afbd8518b25a62703c6344 100644
+--- a/crates/ironrdp-web/src/clipboard.rs
++++ b/crates/ironrdp-web/src/clipboard.rs
+@@ -12,6 +12,8 @@
+ //! will be requested, and when pasting into WordPad, "text/html" will be requested.
+
+ use std::collections::HashMap;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
+
+ use futures_channel::mpsc;
+ use iron_remote_desktop::ClipboardData as _;
+@@ -77,10 +79,9 @@ impl WasmClipboardMessageProxy {
+         Self { tx }
+     }
+
+-    /// Send messages which require action on CLIPRDR SVC
+-    pub(crate) fn send_cliprdr_message(&self, message: ClipboardMessage) {
+-        if self.tx.unbounded_send(RdpInputEvent::Cliprdr(message)).is_err() {
+-            error!("Failed to send os clipboard message, receiver is closed");
 +    fn send_offer_message(&self, message: ClipboardMessage, authority: Option<js_sys::Function>) {
 +        if self.tx.unbounded_send(RdpInputEvent::Cliprdr(message, authority)).is_err() {
 +            error!("Failed to send clipboard offer message, receiver is closed");
          }
      }
 
-@@ -99,7 +103,7 @@ impl WasmClipboardMessageProxy {
+@@ -99,11 +100,12 @@ impl WasmClipboardMessageProxy {
  /// Messages sent by the JS code or CLIPRDR to the backend implementation.
  #[derive(Debug)]
  pub(crate) enum WasmClipboardBackendMessage {
@@ -25,16 +159,25 @@ index 078edcf..7d27b38 100644
 +    LocalClipboardChanged(ClipboardData, Option<js_sys::Function>),
      RemoteDataRequest(ClipboardFormatId),
 
-     RemoteClipboardChanged(Vec<ClipboardFormat>),
-@@ -218,6 +222,7 @@ pub(crate) enum WasmClipboardBackendMessage {
+-    RemoteClipboardChanged(Vec<ClipboardFormat>),
+-    RemoteDataResponse(FormatDataResponse<'static>),
++    RemoteClipboardChanged { formats: Vec<ClipboardFormat>, offer: u64 },
++    RequestRemoteFormat { format: ClipboardFormatId, offer: u64 },
++    RemoteDataResponse { response: FormatDataResponse<'static>, offer: u64 },
+
+     ForceClipboardUpdate,
+
+@@ -218,7 +220,9 @@ pub(crate) enum WasmClipboardBackendMessage {
  /// kept alive until session is terminated.
  pub(crate) struct WasmClipboard {
      local_clipboard: Option<ClipboardData>,
 +    offer_authority: Option<js_sys::Function>,
      remote_clipboard: ClipboardData,
++    remote_offer: Arc<AtomicU64>,
 
      remote_mapping: HashMap<ClipboardFormatId, String>,
-@@ -248,10 +253,16 @@ pub(crate) struct JsClipboardCallbacks {
+     remote_formats_to_read: Vec<ClipboardFormatId>,
+@@ -248,11 +252,18 @@ pub(crate) struct JsClipboardCallbacks {
      pub(crate) on_format_list_response: Option<js_sys::Function>,
  }
 
@@ -49,9 +192,27 @@ index 078edcf..7d27b38 100644
              local_clipboard: None,
 +            offer_authority: None,
              remote_clipboard: ClipboardData::new(),
++            remote_offer: Arc::default(),
              proxy: message_proxy,
              js_callbacks,
-@@ -272,7 +283,7 @@ impl WasmClipboard {
+
+@@ -266,13 +277,23 @@ impl WasmClipboard {
+     pub(crate) fn backend(&self) -> WasmClipboardBackend {
+         WasmClipboardBackend {
+             proxy: self.proxy.clone(),
++            remote_offer: Arc::clone(&self.remote_offer),
++            on_remote_clipboard_changed: self.js_callbacks.on_remote_clipboard_changed.clone(),
+         }
+     }
+
++    pub(crate) fn is_current_remote_offer(&self, offer: u64) -> bool {
++        self.remote_offer.load(Ordering::Relaxed) == offer
++    }
++
++    fn request_remote_format(&self, format: ClipboardFormatId, offer: u64) {
++        self.proxy.send_backend_message(WasmClipboardBackendMessage::RequestRemoteFormat { format, offer });
++    }
++
      fn handle_local_clipboard_changed(
          &mut self,
          clipboard_data: ClipboardData,
@@ -60,7 +221,7 @@ index 078edcf..7d27b38 100644
          let mut formats = Vec::new();
          clipboard_data.items().iter().for_each(|item| {
              match item.mime_type.as_str() {
-@@ -303,7 +314,7 @@ impl WasmClipboard {
+@@ -303,7 +324,7 @@ impl WasmClipboard {
 
          trace!(?formats, "Sending clipboard formats");
 
@@ -69,7 +230,62 @@ index 078edcf..7d27b38 100644
      }
 
      fn process_remote_data_request(
-@@ -583,19 +594,19 @@ impl WasmClipboard {
+@@ -390,13 +411,8 @@ impl WasmClipboard {
+         // We accumulate the formats to fetch in the `remote_formats_to_read` attribute.
+         // Later, we loop over and fetch all of these (see `process_remote_data_response`).
+         //
+-        // SAFETY (stale response concern): clearing both `remote_mapping` and
+-        // `remote_formats_to_read` here is safe because the WASM runtime is
+-        // single-threaded. Any in-flight `FormatDataResponse` for the previous
+-        // format list will be processed after this function returns. At that
+-        // point `remote_formats_to_read` is either empty (response dropped by
+-        // the guard in `process_remote_data_response`) or repopulated with the
+-        // new format list, so stale data cannot be misattributed to a new format.
++        // Cliprdr keeps the offer ID alongside each unanswered request. Responses from replaced
++        // offers are discarded before looking up any format in the current list.
+         self.remote_formats_to_read.clear();
+
+         // We don't fetch every format. There are two reasons for that:
+@@ -482,7 +498,7 @@ impl WasmClipboard {
+         Ok(self.remote_formats_to_read.last().copied())
+     }
+
+-    fn process_remote_data_response(&mut self, response: FormatDataResponse<'_>) -> anyhow::Result<()> {
++    fn process_remote_data_response(&mut self, response: FormatDataResponse<'_>, offer: u64) -> anyhow::Result<()> {
+         let pending_format = match self.remote_formats_to_read.pop() {
+             Some(format) => format,
+             None => {
+@@ -553,16 +569,16 @@ impl WasmClipboard {
+
+         if let Some(format) = self.remote_formats_to_read.last() {
+             // Request next format.
+-            self.proxy
+-                .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(*format));
++            self.request_remote_format(*format, offer);
+         } else {
+             // All text/image formats were read, send clipboard data to JS.
+             let clipboard_data = core::mem::take(&mut self.remote_clipboard);
+
+             if !clipboard_data.is_empty() {
+-                if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
++                if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call2(
+                     &JsValue::NULL,
+                     &JsValue::from(crate::wasm_bridge::ClipboardData::from(clipboard_data)),
++                    &JsValue::from(offer),
+                 ) {
+                     error!(error = ?e, "Failed to call remote clipboard changed callback");
+                 }
+@@ -572,8 +588,7 @@ impl WasmClipboard {
+             // FileGroupDescriptorW. The cliprdr layer handles parsing the file
+             // descriptors and calling `on_remote_file_list()` automatically.
+             if let Some(file_format) = self.pending_file_list_paste.take() {
+-                self.proxy
+-                    .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(file_format));
++                self.request_remote_format(file_format, offer);
+             }
+         }
+
+@@ -583,19 +598,19 @@ impl WasmClipboard {
      /// Process backend event. This method should be called from the main event loop.
      pub(crate) fn process_event(&mut self, event: WasmClipboardBackendMessage) -> anyhow::Result<()> {
          match event {
@@ -99,7 +315,7 @@ index 078edcf..7d27b38 100644
                  let message = match self.process_remote_data_request(format) {
                      Ok(message) => message,
                      Err(e) => {
-@@ -604,8 +615,10 @@ impl WasmClipboard {
+@@ -604,33 +619,29 @@ impl WasmClipboard {
                          FormatDataResponse::new_error()
                      }
                  };
@@ -110,9 +326,54 @@ index 078edcf..7d27b38 100644
 +                    self.offer_authority.clone(),
 +                );
              }
-             WasmClipboardBackendMessage::RemoteClipboardChanged(formats) => {
+-            WasmClipboardBackendMessage::RemoteClipboardChanged(formats) => {
++            WasmClipboardBackendMessage::RemoteClipboardChanged { formats, offer } => {
++                if !self.is_current_remote_offer(offer) {
++                    return Ok(());
++                }
                  match self.process_remote_clipboard_changed(formats) {
-@@ -655,7 +668,7 @@ impl WasmClipboard {
+                     Ok(Some(format)) => {
+                         // We start querying text/image formats right away. This is due to
+                         // absence of delay-rendering in web client.
+                         // If a file list format is also pending, it will be triggered after
+                         // all text/image formats are fetched (see process_remote_data_response).
+-                        self.proxy
+-                            .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(format));
++                        self.request_remote_format(format, offer);
+                     }
+                     Ok(None) => {
+-                        // Invalidate any pending browser copy when the new offer has no text or images.
+-                        if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
+-                            &JsValue::NULL,
+-                            &JsValue::from(crate::wasm_bridge::ClipboardData::from(ClipboardData::new())),
+-                        ) {
+-                            error!(error = ?e, "Failed to notify the browser of a non-text clipboard offer");
+-                        }
+                         // No text/image formats to query. If a file list format was detected,
+                         // trigger it immediately since there's no text/image fetch chain to
+                         // wait for.
+                         if let Some(file_format) = self.pending_file_list_paste.take() {
+-                            self.proxy
+-                                .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(file_format));
++                            self.request_remote_format(file_format, offer);
+                         }
+                     }
+                     Err(e) => {
+@@ -638,8 +649,11 @@ impl WasmClipboard {
+                     }
+                 }
+             }
+-            WasmClipboardBackendMessage::RemoteDataResponse(formats) => {
+-                match self.process_remote_data_response(formats) {
++            WasmClipboardBackendMessage::RemoteDataResponse { response, offer } => {
++                if !self.is_current_remote_offer(offer) {
++                    return Ok(());
++                }
++                match self.process_remote_data_response(response, offer) {
+                     Ok(()) => {}
+                     Err(e) => {
+                         error!(error = format!("{e:#}"), "Failed to process remote data response");
+@@ -655,7 +669,7 @@ impl WasmClipboard {
                  } else {
                      // If no initial clipboard callback was set, send empty format list instead
                      return self
@@ -121,7 +382,64 @@ index 078edcf..7d27b38 100644
                  }
              }
              WasmClipboardBackendMessage::FileListAdvertise { files, clip_data_id } => {
-@@ -1253,6 +1266,54 @@ mod tests {
+@@ -862,7 +876,8 @@ impl WasmClipboard {
+             // The following variants are handled directly in the event loop and should never reach here
+             WasmClipboardBackendMessage::FileContentsRequestSend { .. }
+             | WasmClipboardBackendMessage::FileContentsResponseSend { .. }
+-            | WasmClipboardBackendMessage::InitiateFileCopy { .. } => {
++            | WasmClipboardBackendMessage::InitiateFileCopy { .. }
++            | WasmClipboardBackendMessage::RequestRemoteFormat { .. } => {
+                 error!("Outbound file transfer message should not reach WasmClipboard::process_event");
+                 anyhow::bail!("Unexpected outbound file transfer message in clipboard backend");
+             }
+@@ -877,6 +892,8 @@ impl WasmClipboard {
+ #[derive(Debug)]
+ pub(crate) struct WasmClipboardBackend {
+     proxy: WasmClipboardMessageProxy,
++    remote_offer: Arc<AtomicU64>,
++    on_remote_clipboard_changed: js_sys::Function,
+ }
+
+ impl WasmClipboardBackend {
+@@ -924,17 +941,32 @@ impl CliprdrBackend for WasmClipboardBackend {
+     }
+
+     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+-        self.send_event(WasmClipboardBackendMessage::RemoteClipboardChanged(
+-            available_formats.to_vec(),
+-        ));
++        let offer = self.remote_offer.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
++        // Retire the old browser copy while the FormatList is being accepted. A pending
++        // native write can resume before the application event queue reaches this offer.
++        if let Err(error) = self.on_remote_clipboard_changed.call2(
++            &JsValue::NULL,
++            &JsValue::from(crate::wasm_bridge::ClipboardData::from(ClipboardData::new())),
++            &JsValue::from(offer),
++        ) {
++            error!(?error, "Failed to notify the browser of a remote clipboard offer");
++        }
++        self.send_event(WasmClipboardBackendMessage::RemoteClipboardChanged {
++            formats: available_formats.to_vec(),
++            offer,
++        });
+     }
+
+     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+         self.send_event(WasmClipboardBackendMessage::RemoteDataRequest(request.format));
+     }
+
+-    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+-        self.send_event(WasmClipboardBackendMessage::RemoteDataResponse(response.into_owned()));
++    fn on_format_data_response(&mut self, _response: FormatDataResponse<'_>) {
++        // Unmatched responses and failed file lists cannot supply text or image data.
++    }
++
++    fn on_format_data_response_for_request(&mut self, response: FormatDataResponse<'_>, offer: u64) {
++        self.send_event(WasmClipboardBackendMessage::RemoteDataResponse { response: response.into_owned(), offer });
+     }
+
+     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+@@ -1253,6 +1285,54 @@ mod tests {
          }
      }
 
@@ -176,7 +494,7 @@ index 078edcf..7d27b38 100644
      #[test]
      fn test_wasm_clipboard_backend_new() {
          let (proxy, _rx) = create_test_proxy();
-@@ -1273,7 +1334,7 @@ mod tests {
+@@ -1273,7 +1353,7 @@ mod tests {
          data.items
              .push(ClipboardItem::new_text("text/plain", "Hello World".to_owned()));
 
@@ -185,7 +503,7 @@ index 078edcf..7d27b38 100644
 
          // Should contain CF_UNICODETEXT
          assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT));
-@@ -1289,7 +1350,7 @@ mod tests {
+@@ -1289,7 +1369,7 @@ mod tests {
          data.items
              .push(ClipboardItem::new_text("text/html", "<p>Hello</p>".to_owned()));
 
@@ -194,7 +512,7 @@ index 078edcf..7d27b38 100644
 
          // Should contain CF_UNICODETEXT, HTML Format, and text/html
          assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT));
-@@ -1307,7 +1368,7 @@ mod tests {
+@@ -1307,7 +1387,7 @@ mod tests {
          let png_data = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]; // PNG magic
          data.items.push(ClipboardItem::new_binary("image/png", png_data));
 
@@ -203,7 +521,7 @@ index 078edcf..7d27b38 100644
 
          // Should contain CF_DIBV5, PNG, and image/png
          assert!(formats.iter().any(|f| f.id() == ClipboardFormatId::CF_DIBV5));
-@@ -1337,7 +1398,7 @@ mod tests {
+@@ -1337,7 +1417,7 @@ mod tests {
          let mut data = ClipboardData::new();
          data.items
              .push(ClipboardItem::new_text("text/plain", "Hello World".to_owned()));
@@ -212,7 +530,12 @@ index 078edcf..7d27b38 100644
 
          let response = clipboard
              .process_remote_data_request(ClipboardFormatId::CF_UNICODETEXT)
-@@ -1357,7 +1418,7 @@ mod tests {
+@@ -1353,11 +1433,11 @@ mod tests {
+     fn test_message_proxy_send_cliprdr_message() {
+         let (proxy, mut rx) = create_test_proxy();
+
+-        proxy.send_cliprdr_message(ClipboardMessage::SendInitiateCopy(vec![]));
++        proxy.send_offer_message(ClipboardMessage::SendInitiateCopy(vec![]), None);
 
          // Check message was sent
          match rx.try_recv() {
@@ -221,7 +544,7 @@ index 078edcf..7d27b38 100644
              _ => panic!("Expected Cliprdr message"),
          }
      }
-@@ -1417,13 +1478,13 @@ mod tests {
+@@ -1417,13 +1497,13 @@ mod tests {
          data.items
              .push(ClipboardItem::new_text("text/plain", "test".to_owned()));
 
@@ -237,7 +560,7 @@ index 078edcf..7d27b38 100644
              _ => panic!("Expected SendInitiateCopy message"),
          }
      }
-@@ -1438,7 +1499,7 @@ mod tests {
+@@ -1438,7 +1518,7 @@ mod tests {
          let mut data = ClipboardData::new();
          data.items
              .push(ClipboardItem::new_text("text/plain", "test".to_owned()));
@@ -246,7 +569,7 @@ index 078edcf..7d27b38 100644
 
          // Clear the SendInitiateCopy message
          let _ = rx.try_recv();
-@@ -1451,7 +1512,7 @@ mod tests {
+@@ -1451,7 +1531,7 @@ mod tests {
 
          // Should have sent SendFormatData message
          match rx.try_recv() {
@@ -255,7 +578,7 @@ index 078edcf..7d27b38 100644
              _ => panic!("Expected SendFormatData message"),
          }
      }
-@@ -1471,7 +1532,7 @@ mod tests {
+@@ -1471,7 +1551,7 @@ mod tests {
 
          // Should have sent SendFormatData with error
          match rx.try_recv() {
@@ -264,7 +587,7 @@ index 078edcf..7d27b38 100644
                  assert!(response.is_error());
              }
              _ => panic!("Expected SendFormatData error message"),
-@@ -1503,7 +1564,7 @@ mod tests {
+@@ -1503,7 +1583,7 @@ mod tests {
 
          // Should fall back to sending empty LocalClipboardChanged
          match rx.try_recv() {
@@ -273,7 +596,25 @@ index 078edcf..7d27b38 100644
                  assert!(formats.is_empty()); // Empty clipboard
              }
              _ => panic!("Expected empty SendInitiateCopy message"),
-@@ -1548,7 +1609,7 @@ mod tests {
+@@ -1513,7 +1593,7 @@ mod tests {
+     #[test]
+     fn test_clipboard_backend_capabilities() {
+         let (proxy, _rx) = create_test_proxy();
+-        let backend = WasmClipboardBackend { proxy };
++        let backend = WasmClipboard::new(proxy, create_test_callbacks()).backend();
+
+         let caps = backend.client_capabilities();
+
+@@ -1526,7 +1606,7 @@ mod tests {
+     #[test]
+     fn test_clipboard_backend_as_any() {
+         let (proxy, _rx) = create_test_proxy();
+-        let mut backend = WasmClipboardBackend { proxy };
++        let mut backend = WasmClipboard::new(proxy, create_test_callbacks()).backend();
+
+         // Test AsAny trait implementation
+         let any_ref = backend.as_any();
+@@ -1548,7 +1628,7 @@ mod tests {
          data.items
              .push(ClipboardItem::new_text("text/html", "<p>html</p>".to_owned()));
 
@@ -282,7 +623,7 @@ index 078edcf..7d27b38 100644
 
          // Should contain formats for both text and HTML
          assert!(formats.len() >= 3); // CF_UNICODETEXT, HTML Format, text/html
-@@ -1562,7 +1623,7 @@ mod tests {
+@@ -1562,7 +1642,7 @@ mod tests {
 
          let data = ClipboardData::new(); // Empty
 
@@ -291,7 +632,7 @@ index 078edcf..7d27b38 100644
 
          assert!(formats.is_empty());
      }
-@@ -1577,7 +1638,7 @@ mod tests {
+@@ -1577,7 +1657,7 @@ mod tests {
          data.items
              .push(ClipboardItem::new_binary("application/octet-stream", vec![1, 2, 3]));
 
@@ -300,35 +641,421 @@ index 078edcf..7d27b38 100644
 
          // Unsupported MIME type should not generate any formats
          assert!(formats.is_empty());
-@@ -1707,7 +1768,7 @@ mod tests {
+@@ -1586,7 +1666,7 @@ mod tests {
+     #[test]
+     fn test_backend_temporary_directory() {
+         let (proxy, _rx) = create_test_proxy();
+-        let backend = WasmClipboardBackend { proxy };
++        let backend = WasmClipboard::new(proxy, create_test_callbacks()).backend();
+
+         let temp_dir = backend.temporary_directory();
+
+@@ -1703,11 +1783,11 @@ mod tests {
+
+         let formats = vec![file_list_format(0xC080)];
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged(formats))
++            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged { formats, offer: 0 })
              .unwrap();
 
          match rx.try_recv() {
 -            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
-+            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::RequestRemoteFormat { format, offer: 0 })) => {
                  assert_eq!(format, ClipboardFormatId::new(0xC080));
              }
              other => panic!("Expected SendInitiatePaste for file format, got: {other:?}"),
-@@ -1737,7 +1798,7 @@ mod tests {
+@@ -1732,12 +1812,12 @@ mod tests {
+             file_list_format(0xC080),
+         ];
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged(formats))
++            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged { formats, offer: 0 })
+             .unwrap();
 
          // Step 2: Should get SendInitiatePaste for text first
          match rx.try_recv() {
 -            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
-+            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::RequestRemoteFormat { format, offer: 0 })) => {
                  assert_eq!(format, ClipboardFormatId::CF_UNICODETEXT);
              }
              other => panic!("Expected SendInitiatePaste for CF_UNICODETEXT, got: {other:?}"),
-@@ -1752,7 +1813,7 @@ mod tests {
+@@ -1747,12 +1827,12 @@ mod tests {
+         let text_data: Vec<u8> = vec![0x68, 0x00, 0x69, 0x00, 0x00, 0x00]; // "hi\0" in UTF-16LE
+         let response = FormatDataResponse::new_data(text_data);
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteDataResponse(response.into_owned()))
++            .process_event(WasmClipboardBackendMessage::RemoteDataResponse { response: response.into_owned(), offer: 0 })
+             .unwrap();
 
          // Step 4: After text is done, should get SendInitiatePaste for file format
          match rx.try_recv() {
 -            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
-+            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format), None)) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::RequestRemoteFormat { format, offer: 0 })) => {
                  assert_eq!(
                      format,
                      ClipboardFormatId::new(0xC080),
+diff --git a/crates/ironrdp-web/src/clipboard_session_tests.rs b/crates/ironrdp-web/src/clipboard_session_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eadc243bf0cb0c22f81b7c18ded6033ad9bf62f8
+--- /dev/null
++++ b/crates/ironrdp-web/src/clipboard_session_tests.rs
+@@ -0,0 +1,354 @@
++use std::cell::Cell;
++
++use futures_util::io::Cursor;
++use iron_remote_desktop::{ClipboardData as _, IronError as _, Session as _};
++use ironrdp::cliprdr::pdu::{
++    ClipboardFormat, ClipboardFormatId, ClipboardPdu, FormatDataRequest, FormatList, FormatListResponse,
++};
++use ironrdp::connector::connection_activation::ConnectionActivationFactory;
++use ironrdp::pdu::gcc::RdpVersion;
++use ironrdp::pdu::mcs::{SendDataIndication, SendDataRequest};
++use ironrdp::pdu::rdp::capability_sets::InputFlags;
++use ironrdp::pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
++use ironrdp::pdu::x224::X224;
++use ironrdp_svc::SvcProcessor as _;
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_test::wasm_bindgen_test;
++
++use super::*;
++
++const USER_CHANNEL: u16 = 1002;
++const IO_CHANNEL: u16 = 1003;
++const CLIPBOARD_CHANNEL: u16 = 1004;
++
++struct Browser {
++    fixture: JsValue,
++}
++
++impl Browser {
++    fn new() -> Self {
++        Self {
++            fixture: js_sys::Function::new_no_args(
++                r#"
++                const previous = globalThis.CanvasRenderingContext2D;
++                globalThis.CanvasRenderingContext2D = class {};
++                const socket = {
++                    readyState: 1,
++                    listeners: new Map(),
++                    addEventListener(type, listener) { this.listeners.set(type, listener); },
++                    removeEventListener() {},
++                    close() {},
++                    emit(data) { this.listeners.get("message")({ data }); },
++                };
++                return {
++                    socket,
++                    canvas: { getContext() { return new CanvasRenderingContext2D(); } },
++                    restore() {
++                        if (previous === undefined) delete globalThis.CanvasRenderingContext2D;
++                        else globalThis.CanvasRenderingContext2D = previous;
++                    },
++                };
++            "#,
++            )
++            .call0(&JsValue::NULL)
++            .unwrap(),
++        }
++    }
++
++    fn get(&self, key: &str) -> JsValue {
++        js_sys::Reflect::get(&self.fixture, &JsValue::from_str(key)).unwrap()
++    }
++
++    fn receive(&self, message: ClipboardPdu<'_>) {
++        let body = ironrdp_core::encode_vec(&message).unwrap();
++        let header = ChannelPduHeader {
++            length: u32::try_from(body.len()).unwrap(),
++            flags: ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
++        };
++        let mut data = ironrdp_core::encode_vec(&header).unwrap();
++        data.extend(body);
++        let bytes = ironrdp_core::encode_vec(&X224(SendDataIndication {
++            initiator_id: USER_CHANNEL,
++            channel_id: CLIPBOARD_CHANNEL,
++            user_data: data.into(),
++        }))
++        .unwrap();
++        let socket = self.get("socket");
++        let emit: js_sys::Function = js_sys::Reflect::get(&socket, &JsValue::from_str("emit"))
++            .unwrap()
++            .unchecked_into();
++        emit.call1(&socket, &js_sys::Uint8Array::from(bytes.as_slice()).buffer())
++            .unwrap();
++    }
++}
++
++impl Drop for Browser {
++    fn drop(&mut self) {
++        self.get("restore")
++            .unchecked_into::<js_sys::Function>()
++            .call0(&self.fixture)
++            .unwrap();
++    }
++}
++
++fn clipboard(tx: mpsc::UnboundedSender<RdpInputEvent>, callback: js_sys::Function) -> WasmClipboard {
++    WasmClipboard::new(
++        clipboard::WasmClipboardMessageProxy::new(tx),
++        clipboard::JsClipboardCallbacks {
++            on_remote_clipboard_changed: callback,
++            on_force_clipboard_update: None,
++            on_files_available: None,
++            on_file_contents_request: None,
++            on_file_contents_response: None,
++            on_lock: None,
++            on_unlock: None,
++            on_locks_expired: None,
++            on_format_list_response: None,
++        },
++    )
++}
++
++fn session(browser: &Browser, callback: js_sys::Function) -> (Session, mpsc::UnboundedReceiver<WriterFrame>) {
++    let socket = WebSocket::try_from(browser.get("socket").unchecked_into::<web_sys::WebSocket>()).unwrap();
++    let (reader, _) = futures_util::AsyncReadExt::split(socket);
++    let (writer_tx, writer_rx) = mpsc::unbounded();
++    let (input_events_tx, input_events_rx) = mpsc::unbounded();
++    let clipboard = clipboard(input_events_tx.clone(), callback);
++    let mut static_channels = ironrdp_svc::StaticChannelSet::new();
++    static_channels.insert(CliprdrClient::new(Box::new(clipboard.backend())));
++    static_channels.attach_channel_id(core::any::TypeId::of::<CliprdrClient>(), CLIPBOARD_CHANNEL);
++    let desktop_size = connector::DesktopSize { width: 64, height: 64 };
++    let config = build_config(
++        String::new(),
++        String::new(),
++        None,
++        String::new(),
++        DesktopSize { width: 64, height: 64 },
++        false,
++        SecurityConfig {
++            enable_credssp: true,
++            enable_standard_rdp_security: false,
++        },
++    );
++    (
++        Session {
++            desktop_size,
++            input_database: RefCell::new(ironrdp::input::Database::new()),
++            writer_tx,
++            input_events_tx,
++            render_canvas: browser.get("canvas").unchecked_into(),
++            set_cursor_style_callback: js_sys::Function::new_no_args(""),
++            set_cursor_style_callback_context: JsValue::NULL,
++            canvas_resized_callback: None,
++            audio_playback_callback: None,
++            audio_input_callback: None,
++            audio_input: None,
++            camera_callback: None,
++            camera: None,
++            monitor_layout_callback: None,
++            h264_decoder: None,
++            input_events_rx: RefCell::new(Some(input_events_rx)),
++            rdp_reader: RefCell::new(Some(reader)),
++            clipboard: RefCell::new(Some(Some(clipboard))),
++            printer: RefCell::new(Some(None)),
++            connection_result: RefCell::new(Some(connector::ConnectionResult {
++                io_channel_id: IO_CHANNEL,
++                user_channel_id: USER_CHANNEL,
++                message_channel_id: None,
++                share_id: 0x10000,
++                static_channels,
++                desktop_size,
++                input_flags: InputFlags::empty(),
++                enable_server_pointer: false,
++                pointer_software_rendering: false,
++                refresh_rect_support: false,
++                suppress_output_support: false,
++                window_support_level: None,
++                monitor_layout: None,
++                network_characteristics: None,
++                activation_factory: ConnectionActivationFactory::new(config, IO_CHANNEL, USER_CHANNEL),
++                compression_type: None,
++                server_rdp_version: RdpVersion::V5_PLUS,
++            })),
++        },
++        writer_rx,
++    )
++}
++
++fn next_clipboard_frame(writes: &mut mpsc::UnboundedReceiver<WriterFrame>) -> Option<WriterFrame> {
++    while let Ok(frame) = writes.try_recv() {
++        if !frame.bytes.is_empty() {
++            return Some(frame);
++        }
++    }
++    None
++}
++
++fn clipboard_pdu(frame: &[u8]) -> Vec<u8> {
++    let X224(request): X224<SendDataRequest<'_>> = ironrdp_core::decode(frame).unwrap();
++    assert_eq!(request.channel_id, CLIPBOARD_CHANNEL);
++    // The static channel uses an eight-byte length and flags header.
++    request.user_data[8..].to_vec()
++}
++
++fn text_format_list() -> ClipboardPdu<'static> {
++    ClipboardPdu::FormatList(
++        FormatList::new_unicode(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)], false).unwrap(),
++    )
++}
++
++fn observe_copies() -> (js_sys::Array, js_sys::Function) {
++    let seen = js_sys::Array::new();
++    let callback = js_sys::Function::new_with_args(
++        "seen",
++        "return (data, offer) => seen.push(String(offer) + ':' + (data.isEmpty() ? '' : data.items()[0].value()))",
++    )
++    .call1(&JsValue::NULL, &seen)
++    .unwrap()
++    .unchecked_into();
++    (seen, callback)
++}
++
++#[wasm_bindgen_test]
++fn clipboard_format_list_retires_the_browser_offer_before_processing_the_event_queue() {
++    let (seen, callback) = observe_copies();
++    let (tx, mut rx) = mpsc::unbounded();
++    let mut clipboard = clipboard(tx, callback);
++    let mut channel = CliprdrClient::new(Box::new(clipboard.backend()));
++    let list = ironrdp_core::encode_vec(&text_format_list()).unwrap();
++
++    channel.process(&list).unwrap();
++    assert_eq!(seen.get(0).as_string().as_deref(), Some("1:"));
++    channel.process(&list).unwrap();
++    assert_eq!(seen.get(1).as_string().as_deref(), Some("2:"));
++
++    // The callback ran at acceptance, while the application events were still waiting.
++    let RdpInputEvent::ClipboardBackend(old @ WasmClipboardBackendMessage::RemoteClipboardChanged { offer: 1, .. }) =
++        rx.try_recv().unwrap()
++    else {
++        panic!("expected the original offer event")
++    };
++    let RdpInputEvent::ClipboardBackend(current @ WasmClipboardBackendMessage::RemoteClipboardChanged { offer: 2, .. }) =
++        rx.try_recv().unwrap()
++    else {
++        panic!("expected the replacement offer event")
++    };
++    clipboard.process_event(old).unwrap();
++    assert!(rx.try_recv().is_err(), "retired announcement must not request data");
++    clipboard.process_event(current).unwrap();
++    assert!(matches!(
++        rx.try_recv().unwrap(),
++        RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::RequestRemoteFormat { offer: 2, .. })
++    ));
++}
++
++#[wasm_bindgen_test]
++async fn clipboard_session_discards_delayed_and_failed_replies_then_accepts_the_fresh_offer() {
++    let browser = Browser::new();
++    let (seen, callback) = observe_copies();
++    let (session, mut writes) = session(&browser, callback);
++    let mut run = core::pin::pin!(session.run());
++
++    browser.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
++    assert!(futures_util::poll!(&mut run).is_pending());
++    for expected_len in [1, 2] {
++        browser.receive(text_format_list());
++        assert!(futures_util::poll!(&mut run).is_pending());
++        assert_eq!(seen.length(), expected_len);
++        assert_eq!(
++            clipboard_pdu(&next_clipboard_frame(&mut writes).unwrap().bytes),
++            [3, 0, 1, 0, 0, 0, 0, 0]
++        );
++        assert_eq!(
++            clipboard_pdu(&next_clipboard_frame(&mut writes).unwrap().bytes),
++            [4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0]
++        );
++        assert!(next_clipboard_frame(&mut writes).is_none());
++    }
++
++    session
++        .input_events_tx
++        .unbounded_send(RdpInputEvent::ClipboardBackend(
++            WasmClipboardBackendMessage::RequestRemoteFormat {
++                format: ClipboardFormatId::CF_UNICODETEXT,
++                offer: 1,
++            },
++        ))
++        .unwrap();
++    assert!(futures_util::poll!(&mut run).is_pending());
++    assert!(
++        next_clipboard_frame(&mut writes).is_none(),
++        "retired request must not reach the writer queue"
++    );
++
++    browser.receive(ClipboardPdu::FormatDataResponse(
++        FormatDataResponse::new_unicode_string("late"),
++    ));
++    assert!(futures_util::poll!(&mut run).is_pending());
++    assert_eq!(
++        seen.length(),
++        2,
++        "retired response must never be delivered as replacement data"
++    );
++    browser.receive(ClipboardPdu::FormatDataResponse(FormatDataResponse::new_error()));
++    assert!(futures_util::poll!(&mut run).is_pending());
++    assert_eq!(
++        seen.length(),
++        2,
++        "failed replacement must leave the browser clipboard empty"
++    );
++
++    browser.receive(text_format_list());
++    assert!(futures_util::poll!(&mut run).is_pending());
++    browser.receive(ClipboardPdu::FormatDataResponse(
++        FormatDataResponse::new_unicode_string("fresh"),
++    ));
++    assert!(futures_util::poll!(&mut run).is_pending());
++    assert_eq!(
++        seen.iter().map(|value| value.as_string().unwrap()).collect::<Vec<_>>(),
++        ["1:", "2:", "3:", "3:fresh"]
++    );
++}
++
++#[wasm_bindgen_test]
++async fn clipboard_backend_reply_keeps_authority_through_the_session_writer_queue() {
++    let browser = Browser::new();
++    let (session, mut writes) = session(&browser, js_sys::Function::new_no_args(""));
++    let mut run = core::pin::pin!(session.run());
++    browser.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
++    assert!(futures_util::poll!(&mut run).is_pending());
++
++    for permitted_at_dispatch in [true, false] {
++        let granted = Rc::new(Cell::new(true));
++        let guard = Rc::clone(&granted);
++        let authority = Closure::<dyn Fn() -> bool>::new(move || guard.get());
++        let mut data = ClipboardData::new();
++        data.add_text("text/plain", "A");
++        session
++            .offer_clipboard(
++                &data,
++                Some(authority.as_ref().unchecked_ref::<js_sys::Function>().clone()),
++            )
++            .unwrap_or_else(|error| panic!("{}", error.backtrace()));
++        assert!(futures_util::poll!(&mut run).is_pending());
++        next_clipboard_frame(&mut writes).expect("local format list reached the writer queue");
++        browser.receive(ClipboardPdu::FormatDataRequest(FormatDataRequest {
++            format: ClipboardFormatId::CF_UNICODETEXT,
++        }));
++        assert!(futures_util::poll!(&mut run).is_pending());
++        let response = next_clipboard_frame(&mut writes).expect("backend response reached the writer queue");
++        let mut writer = Cursor::new(Vec::new());
++        granted.set(permitted_at_dispatch);
++        write_frame(&mut writer, response, Some(6)).await.unwrap();
++        let expected: &[u8] = if permitted_at_dispatch {
++            &[5, 0, 1, 0, 4, 0, 0, 0, 65, 0, 0, 0]
++        } else {
++            &[5, 0, 2, 0, 0, 0, 0, 0]
++        };
++        assert_eq!(
++            clipboard_pdu(&writer.into_inner()),
++            expected,
++            "queued format-data PDU must reflect dispatch authority"
++        );
++    }
++}
 diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
-index ada5ca9..18a4637 100644
+index ada5ca983d52295c8b75a7927b0cbd2767109415..18a46372eb13c0ac6a925a0bc9f53eb9e83e4209 100644
 --- a/crates/ironrdp-web/src/lib.rs
 +++ b/crates/ironrdp-web/src/lib.rs
 @@ -52,4 +52,13 @@ mod wasm_bridge {
@@ -346,7 +1073,7 @@ index ada5ca9..18a4637 100644
 +    }
  }
 diff --git a/crates/ironrdp-web/src/monitor_layout_tests.rs b/crates/ironrdp-web/src/monitor_layout_tests.rs
-index 3243871..4a0a924 100644
+index 324387172f0389996927597dff3e63cf6e66807b..4a0a924dfe68298bd067e44c881292f11ef4579f 100644
 --- a/crates/ironrdp-web/src/monitor_layout_tests.rs
 +++ b/crates/ironrdp-web/src/monitor_layout_tests.rs
 @@ -162,10 +162,14 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
@@ -365,7 +1092,7 @@ index 3243871..4a0a924 100644
          rdp_reader: RefCell::new(Some(reader)),
          clipboard: RefCell::new(Some(None)),
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 9919219..de4f479 100644
+index 99192190085b86282ba07b652fcda50880ecc2a4..fe9f8665d9a10838bfc27f68c6b671ab7b959172 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
 @@ -1,6 +1,7 @@
@@ -460,7 +1187,28 @@ index 9919219..de4f479 100644
                                  } else {
                                      // No messages to send to the server
                                      Vec::new()
-@@ -1428,7 +1445,7 @@ impl iron_remote_desktop::Session for Session {
+@@ -1293,6 +1310,20 @@ impl iron_remote_desktop::Session for Session {
+                                         Vec::new()
+                                     }
+                                 }
++                                WasmClipboardBackendMessage::RequestRemoteFormat { format, offer } => {
++                                    if clipboard.as_ref().is_some_and(|clipboard| clipboard.is_current_remote_offer(offer)) {
++                                        if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
++                                            let messages = cliprdr.initiate_paste_with_request_id(format, offer)
++                                                .context("cliprdr initiate paste for remote offer")?;
++                                            let frame = active_stage.process_svc_processor_messages(messages)?;
++                                            vec![ActiveStageOutput::ResponseFrame(frame)]
++                                        } else {
++                                            Vec::new()
++                                        }
++                                    } else {
++                                        Vec::new()
++                                    }
++                                }
+                                 // All other messages are forwarded to clipboard backend
+                                 other => {
+                                     if let Some(clipboard) = &mut clipboard {
+@@ -1428,7 +1459,7 @@ impl iron_remote_desktop::Session for Session {
                  match out {
                      ActiveStageOutput::ResponseFrame(frame) => {
                          self.writer_tx
@@ -469,7 +1217,7 @@ index 9919219..de4f479 100644
                              .context("Send frame to writer task")?;
                      }
                      ActiveStageOutput::GraphicsUpdate(region) => {
-@@ -1554,7 +1571,7 @@ impl iron_remote_desktop::Session for Session {
+@@ -1554,7 +1585,7 @@ impl iron_remote_desktop::Session for Session {
 
                              if written.size().is_some() {
                                  self.writer_tx
@@ -478,7 +1226,7 @@ index 9919219..de4f479 100644
                                      .context("Send frame to writer task")?;
                              }
 
-@@ -1674,7 +1691,7 @@ impl iron_remote_desktop::Session for Session {
+@@ -1674,7 +1705,7 @@ impl iron_remote_desktop::Session for Session {
          let frame = ironrdp::core::encode_vec(&fastpath_input).context("FastPathInput encoding")?;
 
          self.writer_tx
@@ -487,7 +1235,7 @@ index 9919219..de4f479 100644
              .context("Send frame to writer task")?;
 
          Ok(())
-@@ -1689,13 +1706,7 @@ impl iron_remote_desktop::Session for Session {
+@@ -1689,13 +1720,7 @@ impl iron_remote_desktop::Session for Session {
      }
 
      async fn on_clipboard_paste(&self, content: &Self::ClipboardData) -> Result<(), Self::Error> {
@@ -502,7 +1250,7 @@ index 9919219..de4f479 100644
      }
 
      fn resize(
-@@ -1820,6 +1831,21 @@ impl iron_remote_desktop::Session for Session {
+@@ -1820,6 +1845,21 @@ impl iron_remote_desktop::Session for Session {
      }
  }
 
@@ -524,7 +1272,7 @@ index 9919219..de4f479 100644
  fn into_object(val: JsValue) -> Result<js_sys::Object, IronError> {
      val.dyn_into::<js_sys::Object>()
          .map_err(|_| anyhow::anyhow!("expected object").into())
-@@ -2077,42 +2103,147 @@ fn build_config(
+@@ -2077,42 +2117,147 @@ fn build_config(
      }
  }
 
@@ -678,17 +1426,17 @@ index 9919219..de4f479 100644
 +        assert_eq!(delayed.bytes, failure);
      }
 +}
-
--    match inner(rx, rdp_writer, outbound_limit).await {
--        Ok(()) => debug!("writer task ended gracefully"),
--        Err(e) => error!("writer task ended unexpectedly: {e:#}"),
++
 +async fn writer_task(
 +    mut rx: mpsc::UnboundedReceiver<WriterFrame>,
 +    mut rdp_writer: WriteHalf<WebSocket>,
 +    outbound_limit: Option<usize>,
 +) {
 +    debug!("writer task started");
-+
+
+-    match inner(rx, rdp_writer, outbound_limit).await {
+-        Ok(()) => debug!("writer task ended gracefully"),
+-        Err(e) => error!("writer task ended unexpectedly: {e:#}"),
 +    while let Some(frame) = rx.next().await {
 +        if let Err(error) = write_frame(&mut rdp_writer, frame, outbound_limit).await {
 +            error!("writer task ended unexpectedly: {error:#}");
@@ -699,8 +1447,16 @@ index 9919219..de4f479 100644
  }
 
  struct ConnectParams {
+@@ -3488,3 +3633,7 @@ impl ironrdp_egfx::client::GraphicsPipelineHandler for NoopEgfxHandler {
+         ]
+     }
+ }
++
++#[cfg(all(test, target_arch = "wasm32"))]
++#[path = "clipboard_session_tests.rs"]
++mod clipboard_session_tests;
 diff --git a/web-client/iron-remote-desktop/src/interfaces/Session.ts b/web-client/iron-remote-desktop/src/interfaces/Session.ts
-index 887c2a9..7f8695e 100644
+index 887c2a9b3b47c2b1dcde0570380ab567e3d95b36..7f8695ec8203297328c5366867fcd5cc1ed9b44a 100644
 --- a/web-client/iron-remote-desktop/src/interfaces/Session.ts
 +++ b/web-client/iron-remote-desktop/src/interfaces/Session.ts
 @@ -13,6 +13,7 @@ export interface Session {
@@ -711,8 +1467,22 @@ index 887c2a9..7f8695e 100644
      resize(
          width: number,
          height: number,
+diff --git a/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts b/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
+index c99c6a64b0a25df4659d5da85bd38a32a4c47845..d3a7d50ef34c1dbec156cf213f93c5b949601a62 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
+@@ -91,7 +91,8 @@ interface SetCursorStyleCallback {
+ }
+
+ interface RemoteClipboardChangedCallback {
+-    (data: ClipboardData): void;
++    // A backend can announce a new offer with empty data before supplying its payload.
++    (data: ClipboardData, offer?: bigint): void;
+ }
+
+ interface ForceClipboardUpdateCallback {
 diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
-index 84b28be..4ac2278 100644
+index 84b28bec760faa6c89b8a22590f5e03cfb8c2f22..4ac2278691904c409a0c9d1426feada667dcf331 100644
 --- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
 +++ b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
 @@ -39,6 +39,7 @@ export interface UserInteraction {
@@ -724,7 +1494,7 @@ index 84b28be..4ac2278 100644
      setEnableAutoClipboard(enable: boolean): void;
 
 diff --git a/web-client/iron-remote-desktop/src/services/PublicAPI.ts b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
-index cf475c0..638545a 100644
+index cf475c086c540900fb6f361d2f4591b42c66308b..638545aeab025ea286ed222e61f8ebfcc1475325 100644
 --- a/web-client/iron-remote-desktop/src/services/PublicAPI.ts
 +++ b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
 @@ -141,6 +141,7 @@ export class PublicAPI {
@@ -736,7 +1506,7 @@ index cf475c0..638545a 100644
              hasRemoteClipboardData: () => this.clipboardService.hasRemoteClipboardData(),
              saveRemoteClipboardData: this.saveRemoteClipboardData.bind(this),
 diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-index 515d1ed..f814c2e 100644
+index 515d1ed4de6c02d3f5430f8bf00b6cbb6f44ec03..3213326d06253228d6d68d2fceddc608444dad62 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 @@ -9,6 +9,7 @@ const MARKER_MIME = 'application/x-ironrdp-remote-clipboard';
@@ -758,7 +1528,12 @@ index 515d1ed..f814c2e 100644
  interface PendingCopy {
      data: ClipboardData;
      expected: DocumentClipboard['observed'];
-@@ -116,6 +121,12 @@ export class ClipboardService {
+@@ -112,10 +117,17 @@ export class ClipboardService {
+     private monitoringGeneration = 0;
+     // A queued write or retry can finish after a newer copy, pause or disconnect.
+     private remoteCopyRevision = 0;
++    private remoteOffer?: bigint;
+     private monitorTimer?: ReturnType<typeof setTimeout>;
      // Aborting it removes the listener that restarts monitoring once the `clipboard-read` permission is granted.
      private resumeOnGrant?: AbortController;
      private readPermission: PermissionStatus | null = null;
@@ -771,7 +1546,7 @@ index 515d1ed..f814c2e 100644
      // While paused (see setPaused), the clipboard goes neither way.
      private paused: boolean = false;
      // Whether the latest clipboard announced to the server is the one this side sent, as far as this side knows: the
-@@ -146,6 +157,26 @@ export class ClipboardService {
+@@ -146,6 +158,26 @@ export class ClipboardService {
          this.monitoringSuppressed = false;
      }
 
@@ -798,7 +1573,7 @@ index 515d1ed..f814c2e 100644
      /**
       * Pauses the clipboard both ways, or resumes it: for a session that is only watched, say. While paused, the local
       * clipboard is neither read nor sent, and what the server's clipboard gets is dropped, not kept for later. Pausing
-@@ -166,6 +197,7 @@ export class ClipboardService {
+@@ -166,6 +198,7 @@ export class ClipboardService {
              }
              return;
          }
@@ -806,7 +1581,15 @@ index 515d1ed..f814c2e 100644
          this.clearRemoteCopy();
          if (this.offeredLatest) {
              this.offeredLatest = false;
-@@ -211,10 +243,12 @@ export class ClipboardService {
+@@ -195,6 +228,7 @@ export class ClipboardService {
+
+     private clearRemoteCopy() {
+         this.remoteCopyRevision++;
++        this.remoteOffer = undefined;
+         this.shared.pending.delete(this);
+         if (this.clipboardDataToSave !== null) {
+             this.clipboardDataToSave = null;
+@@ -211,10 +245,12 @@ export class ClipboardService {
       */
      dispose(): void {
          this.disposed = true;
@@ -819,7 +1602,7 @@ index 515d1ed..f814c2e 100644
          // Clipboard API is available only in secure contexts (HTTPS).
          if (!window.isSecureContext) {
              this.remoteDesktopService.emitWarningEvent('Clipboard is available only in secure contexts (HTTPS).');
-@@ -240,9 +274,11 @@ export class ClipboardService {
+@@ -240,9 +276,11 @@ export class ClipboardService {
 
          // A live PermissionStatus can change while connected or between connections. A denied read
          // suspends polling, but says nothing about the browser's ability to write incoming data.
@@ -834,7 +1617,7 @@ index 515d1ed..f814c2e 100644
                  const isWebKit =
                      /AppleWebKit\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
                  if (isWebKit) {
-@@ -256,7 +292,7 @@ export class ClipboardService {
+@@ -256,7 +294,7 @@ export class ClipboardService {
                      if (this.remoteDesktopService.autoClipboard && nativeClipboard !== true) {
                          this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
                      }
@@ -843,7 +1626,7 @@ index 515d1ed..f814c2e 100644
                      try {
                          // Try to read clipboard to check if the asyncClipboard pref is enabled
                          await navigator.clipboard.read();
-@@ -290,7 +326,7 @@ export class ClipboardService {
+@@ -290,7 +328,7 @@ export class ClipboardService {
                  this.remoteDesktopService.sessionStartedObservable.subscribe(() => {
                      if (this.disposed) return;
                      this.monitoringActive = true;
@@ -852,7 +1635,7 @@ index 515d1ed..f814c2e 100644
                          this.resumeMonitoringOnceGranted(this.readPermission, this.monitoringGeneration);
                      } else {
                          this.scheduleOnMonitorClipboardUpdate();
-@@ -313,7 +349,7 @@ export class ClipboardService {
+@@ -313,7 +351,7 @@ export class ClipboardService {
          if (data === null) {
              throwIronError('The server did not send the clipboard data.');
          }
@@ -861,7 +1644,7 @@ index 515d1ed..f814c2e 100644
              throwIronError('The remote clipboard copy is no longer allowed.');
          }
          if (this.shared.writing) {
-@@ -334,6 +370,11 @@ export class ClipboardService {
+@@ -334,6 +372,11 @@ export class ClipboardService {
          mayWrite?: () => boolean,
      ): Promise<void> {
          const revision = this.remoteCopyRevision;
@@ -873,7 +1656,7 @@ index 515d1ed..f814c2e 100644
          this.shared.writing = true;
          const writeRevision = ++this.shared.writeRevision;
          try {
-@@ -341,7 +382,7 @@ export class ClipboardService {
+@@ -341,7 +384,7 @@ export class ClipboardService {
              let marker: string | undefined;
              if (typeof data === 'string') {
                  contents['text/plain'] = data;
@@ -882,7 +1665,7 @@ index 515d1ed..f814c2e 100644
              } else {
                  const blobs: Record<string, Blob> = {};
                  for (const item of data.items()) {
-@@ -350,7 +391,7 @@ export class ClipboardService {
+@@ -350,7 +393,7 @@ export class ClipboardService {
                      contents[mime] = value;
                      blobs[mime] = new Blob([value], { type: mime });
                  }
@@ -891,7 +1674,7 @@ index 515d1ed..f814c2e 100644
              }
              // Every pane can observe the successful write, even if its source reconnected or was disposed.
              const entry = marker ? { marker } : { contents };
-@@ -358,7 +399,6 @@ export class ClipboardService {
+@@ -358,7 +401,6 @@ export class ClipboardService {
              for (const pending of this.shared.pending.values()) {
                  if (pending.waitingForWrite === writeRevision) {
                      pending.expected = this.shared.observed;
@@ -899,7 +1682,7 @@ index 515d1ed..f814c2e 100644
                  }
              }
              if (revision === this.remoteCopyRevision) {
-@@ -366,6 +406,9 @@ export class ClipboardService {
+@@ -366,6 +408,9 @@ export class ClipboardService {
              }
          } finally {
              this.shared.writing = false;
@@ -909,7 +1692,7 @@ index 515d1ed..f814c2e 100644
              for (const pane of this.shared.pending.keys()) {
                  pane.flushFocused();
              }
-@@ -374,25 +417,22 @@ export class ClipboardService {
+@@ -374,25 +419,22 @@ export class ClipboardService {
 
      private async writeClipboardItem(
          blobs: Record<string, Blob>,
@@ -938,7 +1721,7 @@ index 515d1ed..f814c2e 100644
                  if (!formatRefused || !current()) throw err;
                  if (automaticExpected !== undefined) {
                      const writeRevision = this.shared.writeRevision;
-@@ -403,17 +443,32 @@ export class ClipboardService {
+@@ -403,17 +445,32 @@ export class ClipboardService {
                  if (err.message.includes(MARKER_MIME)) this.shared.markerRefused = true;
              }
          }
@@ -975,31 +1758,31 @@ index 515d1ed..f814c2e 100644
          }
 
          const value = await navigator.clipboard.read().catch((err) => {
-@@ -448,28 +503,38 @@ export class ClipboardService {
+@@ -448,28 +505,38 @@ export class ClipboardService {
              }
          }
 
 -        await this.sendLocalClipboardData(clipboardData, generation);
 +        await this.sendLocalClipboardData(clipboardData, current);
-     }
-
--    private isClipboardReadDenied(): boolean {
--        return this.readPermission?.state === 'denied';
++    }
++
 +    private isClipboardReadBlocked(): boolean {
 +        const state = this.readPermission?.state;
 +        return state === 'denied' || (this.nativeClipboard && (state === 'prompt' || this.nativeReadQueryFailed));
      }
 
--    private assertCanSendClipboard(generation: number): void {
--        if (this.isClipboardReadDenied()) {
--            throwIronError('Clipboard read permission is denied.');
+-    private isClipboardReadDenied(): boolean {
+-        return this.readPermission?.state === 'denied';
 +    private localOfferAuthority(): () => boolean {
 +        const generation = this.monitoringGeneration;
 +        const revision = this.readRevision;
 +        return () => !this.disposed && !this.paused && this.maySend() && !this.isClipboardReadBlocked() &&
 +            generation === this.monitoringGeneration && revision === this.readRevision;
-+    }
-+
+     }
+
+-    private assertCanSendClipboard(generation: number): void {
+-        if (this.isClipboardReadDenied()) {
+-            throwIronError('Clipboard read permission is denied.');
 +    private assertCanSendClipboard(current: () => boolean): void {
 +        if (this.isClipboardReadBlocked()) {
 +            throwIronError(this.readPermission?.state === 'denied'
@@ -1025,7 +1808,7 @@ index 515d1ed..f814c2e 100644
          }
      }
 
-@@ -495,7 +560,7 @@ export class ClipboardService {
+@@ -495,7 +562,7 @@ export class ClipboardService {
          if (expected !== this.shared.observed) return undefined;
          // An unread clipboard can reuse a comparable entry, but cannot establish a new opaque observation.
          const unread = expected.entry ?? undefined;
@@ -1034,7 +1817,7 @@ index 515d1ed..f814c2e 100644
              (!this.resumeOnGrant || this.resumeOnGrant.signal.aborted);
          if (!canRead()) return unread;
 
-@@ -541,7 +606,7 @@ export class ClipboardService {
+@@ -541,7 +608,7 @@ export class ClipboardService {
      /** Write the latest automatic copy once its session has the focus and the previous write has settled. */
      async flushFocused(): Promise<void> {
          const pending = this.shared.pending.get(this);
@@ -1043,7 +1826,7 @@ index 515d1ed..f814c2e 100644
          if (this.shared.writing || !this.isFocused()) {
              pending.deferred = true;
              return;
-@@ -568,7 +633,7 @@ export class ClipboardService {
+@@ -568,7 +635,7 @@ export class ClipboardService {
          try {
              await this.writeRemoteCopy(pending.data, pending.expected);
          } catch {
@@ -1052,7 +1835,7 @@ index 515d1ed..f814c2e 100644
          }
      }
 
-@@ -583,14 +648,14 @@ export class ClipboardService {
+@@ -583,14 +650,14 @@ export class ClipboardService {
              if (this.disposed) {
                  return;
              }
@@ -1071,7 +1854,7 @@ index 515d1ed..f814c2e 100644
                  await this.remoteDesktopService.onClipboardChangedEmpty();
              }
          } catch (err) {
-@@ -604,7 +669,7 @@ export class ClipboardService {
+@@ -604,18 +671,25 @@ export class ClipboardService {
          this.clearRemoteCopy();
          this.offeredLatest = false;
          this.withdrawn = false;
@@ -1079,21 +1862,46 @@ index 515d1ed..f814c2e 100644
 +        return this.paused || this.disposed || !this.mayReceive();
      }
 
-     // This callback is required to update client clipboard state when remote side has changed.
-@@ -636,10 +701,10 @@ export class ClipboardService {
-         const writeRevision = this.shared.writeRevision;
-         const previous = this.shared.observed;
+-    // This callback is required to update client clipboard state when remote side has changed.
+-    private onRemoteClipboardChangedManualMode(data: ClipboardData) {
+-        if (this.serverCopied() || data.isEmpty()) return;
++    private acceptsRemoteClipboardData(data: ClipboardData, offer?: bigint): boolean {
++        if (offer === undefined) return !this.serverCopied() && !data.isEmpty();
++        if (data.isEmpty()) {
++            if (!this.serverCopied()) this.remoteOffer = offer;
++            return false;
++        }
++        return this.remoteOffer === offer && !this.paused && !this.disposed && this.mayReceive();
++    }
++
++    private onRemoteClipboardChangedManualMode(data: ClipboardData, offer?: bigint) {
++        if (!this.acceptsRemoteClipboardData(data, offer)) return;
+         this.offerRemoteCopy(data);
+     }
+
+-    // This callback is required to update client clipboard state when remote side has changed.
+-    private onRemoteClipboardChangedAutoMode(data: ClipboardData) {
+-        if (this.serverCopied() || data.isEmpty()) return;
++    private onRemoteClipboardChangedAutoMode(data: ClipboardData, offer?: bigint) {
++        if (!this.acceptsRemoteClipboardData(data, offer)) return;
+         this.shared.pending.set(this, {
+             data,
+             expected: this.shared.observed,
+@@ -638,20 +712,17 @@ export class ClipboardService {
          const revision = this.remoteCopyRevision;
-+        const current = this.localOfferAuthority();
          let stopped = false;
          try {
 -            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused || this.shared.writing ||
 -                this.isClipboardReadDenied()) {
-+            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.shared.writing || !current()) {
+-                return;
+-            }
+-
+-            if (!this.isFocused()) {
++            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.shared.writing || !this.isFocused()) {
                  return;
              }
-
-@@ -649,9 +714,9 @@ export class ClipboardService {
++            const current = this.localOfferAuthority();
++            if (!current()) return;
 
              const entry = await readClipboardEntry();
              // Focus, lifecycle, or a browser write can change while read() or getType() is pending.
@@ -1105,7 +1913,7 @@ index 515d1ed..f814c2e 100644
 
              const unchanged = this.observeClipboard(entry);
              if (!entry || 'marker' in entry || (unchanged && previous.remote)) {
-@@ -671,13 +736,9 @@ export class ClipboardService {
+@@ -671,13 +742,9 @@ export class ClipboardService {
                      clipboardData.addBinary(kind, value);
                  }
              }
@@ -1121,7 +1929,7 @@ index 515d1ed..f814c2e 100644
                  return;
              }
              // Chromium checks the focus again once the permission check completes, and rejects with
-@@ -689,12 +750,12 @@ export class ClipboardService {
+@@ -689,12 +756,12 @@ export class ClipboardService {
                  if (!this.isCurrentMonitor(generation)) {
                      return;
                  }
@@ -1138,7 +1946,7 @@ index 515d1ed..f814c2e 100644
                      }
                      stopped = true;
                      return;
-@@ -714,7 +775,7 @@ export class ClipboardService {
+@@ -714,7 +781,7 @@ export class ClipboardService {
          } finally {
              if (!stopped && this.isCurrentMonitor(generation)) {
                  const permission = this.readPermission;
@@ -1147,7 +1955,7 @@ index 515d1ed..f814c2e 100644
                      this.resumeMonitoringOnceGranted(permission, generation);
                  } else {
                      this.scheduleOnMonitorClipboardUpdate();
-@@ -723,15 +784,29 @@ export class ClipboardService {
+@@ -723,15 +790,29 @@ export class ClipboardService {
          }
      }
 
@@ -1181,7 +1989,18 @@ index 515d1ed..f814c2e 100644
      // Restarts monitoring when the user grants the permission (e.g. in the site settings), without a page reload.
      private resumeMonitoringOnceGranted(permission: PermissionStatus, generation: number) {
          this.resumeOnGrant?.abort();
-@@ -785,7 +860,7 @@ export class ClipboardService {
+@@ -770,8 +851,8 @@ export class ClipboardService {
+
+     // Firefox specific function.
+     // This callback is required to update client clipboard state when remote side has changed.
+-    private ffOnRemoteClipboardChanged(data: ClipboardData) {
+-        if (this.serverCopied()) {
++    private ffOnRemoteClipboardChanged(data: ClipboardData, offer?: bigint) {
++        if (!this.acceptsRemoteClipboardData(data, offer)) {
+             return;
+         }
+         const value = this.ffRetrieveTextData(data);
+@@ -785,7 +866,7 @@ export class ClipboardService {
      //
      // Sends local clipboard's content to the server.
      // Returns the result of the operation. On failure, it additionally raises an error session event.
@@ -1190,7 +2009,7 @@ index 515d1ed..f814c2e 100644
          if (this.ClipboardApiSupported !== ClipboardApiSupported.TextOnly) {
              throwIronError('The browser does not support clipboard read.');
          }
-@@ -802,6 +877,6 @@ export class ClipboardService {
+@@ -802,6 +883,6 @@ export class ClipboardService {
          const clipboardData = new this.module.ClipboardData();
          clipboardData.addText('text/plain', value);
 
@@ -1199,7 +2018,7 @@ index 515d1ed..f814c2e 100644
      }
  }
 diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
-index a5f8c52..45ae3ab 100644
+index a5f8c52ff4f84a010d1ea2e38c3ac3c2a4c1cf44..6e5b062c96fb5f29a930f92b7d2fb05636e6d4b5 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
 @@ -113,6 +113,15 @@ describe('clipboard lifecycle', () => {
@@ -1218,7 +2037,98 @@ index a5f8c52..45ae3ab 100644
      });
 
      afterEach(() => {
-@@ -1949,6 +1958,121 @@ describe('clipboard lifecycle', () => {
+@@ -1463,8 +1472,8 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+
+-    async function connectClipboard() {
+-        let remoteCopy!: (data: ClipboardData) => void;
++    async function connectClipboard(nativeClipboard = false, autoClipboard = true) {
++        let remoteCopy!: (data: ClipboardData, offer?: bigint) => void;
+         let forceUpdate!: () => void;
+         let endSession!: () => void;
+         const attempts: { shutdown: ReturnType<typeof vi.fn>; free: ReturnType<typeof vi.fn>; run: ReturnType<typeof vi.fn> }[] = [];
+@@ -1502,8 +1511,9 @@ describe('clipboard lifecycle', () => {
+         } as unknown as RemoteDesktopModule;
+         const service = new RemoteDesktopService(connecting);
+         service.setCanvas(document.createElement('canvas'));
++        service.setEnableAutoClipboard(autoClipboard);
+         const clipboard = new ClipboardService(service, connecting);
+-        await clipboard.initClipboard();
++        await clipboard.initClipboard(nativeClipboard);
+         const config = new ConfigBuilder()
+             .withDestination('host:3389')
+             .withProxyAddress('ws://proxy')
+@@ -1517,6 +1527,68 @@ describe('clipboard lifecycle', () => {
+         return { service, clipboard, reconnect, attempts, ...await reconnect() };
+     }
+
++    it.each([true, false])('retires a held native copy on the replacement announcement (automatic %s)', async (automatic) => {
++        const { clipboard, remoteCopy } = await connectClipboard(true, automatic);
++        const held = gate();
++        const native = navigator.clipboard as Clipboard & {
++            writeIfCurrent(content: ClipboardItem[], isCurrent: () => boolean): Promise<boolean>;
++        };
++        const commit = native.writeIfCurrent;
++        const guardedWrite = vi.fn(commit).mockImplementationOnce(async (content, isCurrent) => {
++            await held.wait;
++            return commit(content, isCurrent);
++        });
++        Object.defineProperty(native, 'writeIfCurrent', { configurable: true, value: guardedWrite });
++        const announce = (offer: bigint) => remoteCopy(new module.ClipboardData(), offer);
++        announce(1n);
++        remoteCopy(textData('old copy'), 1n);
++        const saving = automatic ? undefined : clipboard.saveRemoteClipboardData().catch(error => error.backtrace());
++        await tick();
++        expect(guardedWrite).toHaveBeenCalledOnce();
++        expect(written).toEqual([]);
++
++        // The next format list is accepted while the first copy is still serializing.
++        announce(2n);
++        expect(clipboard.hasRemoteClipboardData()).toBe(false);
++        remoteCopy(textData('late payload for the old offer'), 1n);
++        held.release();
++        await tick();
++        if (saving) expect(await saving).toContain('The remote clipboard copy is no longer allowed.');
++        expect(written).toEqual([]);
++        expect(guardedWrite).toHaveBeenCalledOnce();
++        expect(clipboard.hasRemoteClipboardData()).toBe(false);
++
++        // Offer 2 never delivered data. A subsequent offer owns its successful payload.
++        announce(3n);
++        remoteCopy(textData('fresh copy'), 3n);
++        if (!automatic) await clipboard.saveRemoteClipboardData();
++        await tick();
++        expect(written).toEqual(['fresh copy']);
++        clipboard.dispose();
++    });
++
++    it('checks focus before evaluating clipboard authority on each background tick', async () => {
++        const { service, clipboard } = await started(undefined, true, true);
++        const maySend = vi.fn(() => true);
++        clipboard.setClipboardAccess(maySend, () => true);
++        maySend.mockClear();
++        const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        localCopy('focused edit');
++
++        focused = false;
++        await vi.advanceTimersByTimeAsync(600);
++        expect(maySend).not.toHaveBeenCalled();
++        expect(reads).not.toHaveBeenCalled();
++        expect(sent).not.toHaveBeenCalled();
++
++        focused = true;
++        await vi.advanceTimersByTimeAsync(100);
++        expect(maySend).toHaveBeenCalled();
++        expect(reads).toHaveBeenCalledOnce();
++        expect(sent).toHaveBeenCalledOnce();
++        clipboard.dispose();
++    });
++
+     it('sends the unchanged local clipboard once to each connection', async () => {
+         const first = await connectClipboard();
+         const sent = vi.spyOn(first.service, 'onClipboardChanged').mockResolvedValue();
+@@ -1949,6 +2021,121 @@ describe('clipboard lifecycle', () => {
          clipboard.dispose();
      });
 
@@ -1341,9 +2251,29 @@ index a5f8c52..45ae3ab 100644
          const [first, second] = [sessionElement(), sessionElement()];
          const one = await started(first);
 diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
-index 11ad51e..f1e2e3e 100644
+index 11ad51ee03de69fa6ecd750a06947bdbdffefc23..d29332b55cc593e484d1ba715933a88844893f92 100644
 --- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -19,7 +19,7 @@ import { Observable } from '../lib/Observable';
+ import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInfo';
+ import type { FileTransferProvider } from '../interfaces/FileTransferProvider';
+
+-type OnRemoteClipboardChanged = (data: ClipboardData) => void;
++type OnRemoteClipboardChanged = (data: ClipboardData, offer?: bigint) => void;
+ type OnForceClipboardUpdate = () => void;
+ type OnCanvasResized = () => void;
+ type OnWarning = (data: string) => void;
+@@ -207,8 +207,8 @@ export class RemoteDesktopService {
+         });
+
+         if (this.onRemoteClipboardChanged != null && this.enableClipboard) {
+-            sessionBuilder.remoteClipboardChangedCallback((data) => {
+-                if (isCurrent()) this.onRemoteClipboardChanged?.(data);
++            sessionBuilder.remoteClipboardChangedCallback((data, offer) => {
++                if (isCurrent()) this.onRemoteClipboardChanged?.(data, offer);
+             });
+         }
+         if (this.onForceClipboardUpdate != null && this.enableClipboard) {
 @@ -348,18 +348,27 @@ export class RemoteDesktopService {
 
      /// Triggered by the browser when local clipboard is updated. Clipboard backend should

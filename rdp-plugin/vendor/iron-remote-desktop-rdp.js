@@ -19,7 +19,7 @@ class q {
    * @param {Uint8Array} binary
    */
   addBinary(A, I) {
-    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = R, E = TA(I, C.__wbindgen_malloc), D = R;
+    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = M, E = tA(I, C.__wbindgen_malloc), D = M;
     C.clipboarddata_addBinary(this.__wbg_ptr, g, B, E, D);
   }
   /**
@@ -27,7 +27,7 @@ class q {
    * @param {string} text
    */
   addText(A, I) {
-    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = R, E = F(I, C.__wbindgen_malloc, C.__wbindgen_realloc), D = R;
+    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = M, E = F(I, C.__wbindgen_malloc, C.__wbindgen_realloc), D = M;
     C.clipboarddata_addText(this.__wbg_ptr, g, B, E, D);
   }
   constructor() {
@@ -45,14 +45,14 @@ class q {
    */
   items() {
     const A = C.clipboarddata_items(this.__wbg_ptr);
-    var I = jA(A[0], A[1]);
+    var I = lA(A[0], A[1]);
     return C.__wbindgen_free(A[0], A[1] * 4, 4), I;
   }
 }
 Symbol.dispose && (q.prototype[Symbol.dispose] = q.prototype.free);
-class P {
+class z {
   static __wrap(A) {
-    const I = Object.create(P.prototype);
+    const I = Object.create(z.prototype);
     return I.__wbg_ptr = A, wA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
@@ -70,7 +70,7 @@ class P {
     let A, I;
     try {
       const g = C.clipboarditem_mimeType(this.__wbg_ptr);
-      return A = g[0], I = g[1], M(g[0], g[1]);
+      return A = g[0], I = g[1], R(g[0], g[1]);
     } finally {
       C.__wbindgen_free(A, I, 1);
     }
@@ -82,10 +82,10 @@ class P {
     return C.clipboarditem_value(this.__wbg_ptr);
   }
 }
-Symbol.dispose && (P.prototype[Symbol.dispose] = P.prototype.free);
-class j {
+Symbol.dispose && (z.prototype[Symbol.dispose] = z.prototype.free);
+class l {
   static __wrap(A) {
-    const I = Object.create(j.prototype);
+    const I = Object.create(l.prototype);
     return I.__wbg_ptr = A, AA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
@@ -129,7 +129,7 @@ class j {
     C.__wbg_set_desktopsize_width(this.__wbg_ptr, A);
   }
 }
-Symbol.dispose && (j.prototype[Symbol.dispose] = j.prototype.free);
+Symbol.dispose && (l.prototype[Symbol.dispose] = l.prototype.free);
 class K {
   static __wrap(A) {
     const I = Object.create(K.prototype);
@@ -230,7 +230,7 @@ class G {
    * @param {any} value
    */
   constructor(A, I) {
-    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = R, E = C.extension_create(g, B, I);
+    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = M, E = C.extension_create(g, B, I);
     return this.__wbg_ptr = E, oA.register(this, this.__wbg_ptr, this), this;
   }
 }
@@ -248,7 +248,7 @@ class _ {
    * @param {DeviceEvent} event
    */
   addEvent(A) {
-    x(A, K);
+    j(A, K);
     var I = A.__destroy_into_raw();
     C.inputtransaction_addEvent(this.__wbg_ptr, I);
   }
@@ -258,9 +258,9 @@ class _ {
   }
 }
 Symbol.dispose && (_.prototype[Symbol.dispose] = _.prototype.free);
-class z {
+class P {
   static __wrap(A) {
-    const I = Object.create(z.prototype);
+    const I = Object.create(P.prototype);
     return I.__wbg_ptr = A, kA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
@@ -278,7 +278,7 @@ class z {
     let A, I;
     try {
       const g = C.ironerror_backtrace(this.__wbg_ptr);
-      return A = g[0], I = g[1], M(g[0], g[1]);
+      return A = g[0], I = g[1], R(g[0], g[1]);
     } finally {
       C.__wbindgen_free(A, I, 1);
     }
@@ -297,15 +297,15 @@ class z {
     return A === 0 ? void 0 : n.__wrap(A);
   }
 }
-Symbol.dispose && (z.prototype[Symbol.dispose] = z.prototype.free);
+Symbol.dispose && (P.prototype[Symbol.dispose] = P.prototype.free);
 class n {
   static __wrap(A) {
     const I = Object.create(n.prototype);
-    return I.__wbg_ptr = A, RA.register(I, I.__wbg_ptr, I), I;
+    return I.__wbg_ptr = A, MA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
     const A = this.__wbg_ptr;
-    return this.__wbg_ptr = 0, RA.unregister(this), A;
+    return this.__wbg_ptr = 0, MA.unregister(this), A;
   }
   free() {
     const A = this.__destroy_into_raw();
@@ -391,7 +391,7 @@ class iA {
    * @returns {number | undefined}
    */
   getInt(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.rdpfile_getInt(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.rdpfile_getInt(this.__wbg_ptr, I, g);
     return B === Number.MAX_SAFE_INTEGER ? void 0 : B;
   }
   /**
@@ -399,16 +399,16 @@ class iA {
    * @returns {string | undefined}
    */
   getStr(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.rdpfile_getStr(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.rdpfile_getStr(this.__wbg_ptr, I, g);
     let E;
-    return B[0] !== 0 && (E = M(B[0], B[1]), C.__wbindgen_free(B[0], B[1] * 1, 1)), E;
+    return B[0] !== 0 && (E = R(B[0], B[1]), C.__wbindgen_free(B[0], B[1] * 1, 1)), E;
   }
   /**
    * @param {string} key
    * @param {number} value
    */
   insertInt(A, I) {
-    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = R;
+    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = M;
     C.rdpfile_insertInt(this.__wbg_ptr, g, B, I);
   }
   /**
@@ -416,14 +416,14 @@ class iA {
    * @param {string} value
    */
   insertStr(A, I) {
-    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = R, E = F(I, C.__wbindgen_malloc, C.__wbindgen_realloc), D = R;
+    const g = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), B = M, E = F(I, C.__wbindgen_malloc, C.__wbindgen_realloc), D = M;
     C.rdpfile_insertStr(this.__wbg_ptr, g, B, E, D);
   }
   /**
    * @param {string} config
    */
   parse(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R;
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M;
     C.rdpfile_parse(this.__wbg_ptr, I, g);
   }
   /**
@@ -433,21 +433,21 @@ class iA {
     let A, I;
     try {
       const g = C.rdpfile_write(this.__wbg_ptr);
-      return A = g[0], I = g[1], M(g[0], g[1]);
+      return A = g[0], I = g[1], R(g[0], g[1]);
     } finally {
       C.__wbindgen_free(A, I, 1);
     }
   }
 }
 Symbol.dispose && (iA.prototype[Symbol.dispose] = iA.prototype.free);
-class r {
+class v {
   static __wrap(A) {
-    const I = Object.create(r.prototype);
-    return I.__wbg_ptr = A, MA.register(I, I.__wbg_ptr, I), I;
+    const I = Object.create(v.prototype);
+    return I.__wbg_ptr = A, RA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
     const A = this.__wbg_ptr;
-    return this.__wbg_ptr = 0, MA.unregister(this), A;
+    return this.__wbg_ptr = 0, RA.unregister(this), A;
   }
   free() {
     const A = this.__destroy_into_raw();
@@ -457,7 +457,7 @@ class r {
    * @param {InputTransaction} transaction
    */
   applyInputs(A) {
-    x(A, _);
+    j(A, _);
     var I = A.__destroy_into_raw();
     const g = C.session_applyInputs(this.__wbg_ptr, I);
     if (g[1])
@@ -468,14 +468,14 @@ class r {
    */
   desktopSize() {
     const A = C.session_desktopSize(this.__wbg_ptr);
-    return j.__wrap(A);
+    return l.__wrap(A);
   }
   /**
    * @param {Extension} ext
    * @returns {any}
    */
   invokeExtension(A) {
-    x(A, G);
+    j(A, G);
     var I = A.__destroy_into_raw();
     const g = C.session_invokeExtension(this.__wbg_ptr, I);
     if (g[2])
@@ -488,7 +488,7 @@ class r {
    * @param {Function} is_current
    */
   offerClipboard(A, I) {
-    x(A, q);
+    j(A, q);
     const g = C.session_offerClipboard(this.__wbg_ptr, A.__wbg_ptr, I);
     if (g[1])
       throw s(g[0]);
@@ -498,7 +498,7 @@ class r {
    * @returns {Promise<void>}
    */
   onClipboardPaste(A) {
-    return x(A, q), C.session_onClipboardPaste(this.__wbg_ptr, A.__wbg_ptr);
+    return j(A, q), C.session_onClipboardPaste(this.__wbg_ptr, A.__wbg_ptr);
   }
   releaseAllInputs() {
     const A = C.session_releaseAllInputs(this.__wbg_ptr);
@@ -544,7 +544,7 @@ class r {
       throw s(E[0]);
   }
 }
-Symbol.dispose && (r.prototype[Symbol.dispose] = r.prototype.free);
+Symbol.dispose && (v.prototype[Symbol.dispose] = v.prototype.free);
 class y {
   static __wrap(A) {
     const I = Object.create(y.prototype);
@@ -563,7 +563,7 @@ class y {
    * @returns {SessionBuilder}
    */
   authToken(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_authToken(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_authToken(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -589,7 +589,7 @@ class y {
    * @returns {SessionBuilder}
    */
   desktopSize(A) {
-    x(A, j);
+    j(A, l);
     var I = A.__destroy_into_raw();
     const g = C.sessionbuilder_desktopSize(this.__wbg_ptr, I);
     return y.__wrap(g);
@@ -599,7 +599,7 @@ class y {
    * @returns {SessionBuilder}
    */
   destination(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_destination(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_destination(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -607,7 +607,7 @@ class y {
    * @returns {SessionBuilder}
    */
   extension(A) {
-    x(A, G);
+    j(A, G);
     var I = A.__destroy_into_raw();
     const g = C.sessionbuilder_extension(this.__wbg_ptr, I);
     return y.__wrap(g);
@@ -625,7 +625,7 @@ class y {
    * @returns {SessionBuilder}
    */
   password(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_password(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_password(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -633,7 +633,7 @@ class y {
    * @returns {SessionBuilder}
    */
   proxyAddress(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_proxyAddress(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_proxyAddress(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -657,7 +657,7 @@ class y {
    * @returns {SessionBuilder}
    */
   serverDomain(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_serverDomain(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_serverDomain(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -681,7 +681,7 @@ class y {
    * @returns {SessionBuilder}
    */
   username(A) {
-    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R, B = C.sessionbuilder_username(this.__wbg_ptr, I, g);
+    const I = F(A, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M, B = C.sessionbuilder_username(this.__wbg_ptr, I, g);
     return y.__wrap(B);
   }
   /**
@@ -694,9 +694,9 @@ class y {
   }
 }
 Symbol.dispose && (y.prototype[Symbol.dispose] = y.prototype.free);
-class e {
+class r {
   static __wrap(A) {
-    const I = Object.create(e.prototype);
+    const I = Object.create(r.prototype);
     return I.__wbg_ptr = A, yA.register(I, I.__wbg_ptr, I), I;
   }
   __destroy_into_raw() {
@@ -714,15 +714,15 @@ class e {
     let A, I;
     try {
       const g = C.sessionterminationinfo_reason(this.__wbg_ptr);
-      return A = g[0], I = g[1], M(g[0], g[1]);
+      return A = g[0], I = g[1], R(g[0], g[1]);
     } finally {
       C.__wbindgen_free(A, I, 1);
     }
   }
 }
-Symbol.dispose && (e.prototype[Symbol.dispose] = e.prototype.free);
+Symbol.dispose && (r.prototype[Symbol.dispose] = r.prototype.free);
 function KA(Q, A) {
-  const I = F(Q, C.__wbindgen_malloc, C.__wbindgen_realloc), g = R;
+  const I = F(Q, C.__wbindgen_malloc, C.__wbindgen_realloc), g = M;
   C.setup(I, g, A);
 }
 function aA() {
@@ -735,7 +735,7 @@ function aA() {
         return S(g) ? 16777215 : g ? 1 : 0;
       },
       __wbg___wbindgen_debug_string_4687d8d8c2017d52: function(A, I) {
-        const g = QA(I), B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = QA(I), B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg___wbindgen_is_function_1f9d30630b8b1d3d: function(A) {
@@ -760,23 +760,23 @@ function aA() {
       },
       __wbg___wbindgen_string_get_0380ccaa2f57f0d9: function(A, I) {
         const g = I, B = typeof g == "string" ? g : void 0;
-        var E = S(B) ? 0 : F(B, C.__wbindgen_malloc, C.__wbindgen_realloc), D = R;
+        var E = S(B) ? 0 : F(B, C.__wbindgen_malloc, C.__wbindgen_realloc), D = M;
         Y().setInt32(A + 4, D, true), Y().setInt32(A + 0, E, true);
       },
       __wbg___wbindgen_throw_41e9ee4f547fc59a: function(A, I) {
-        throw new Error(M(A, I));
+        throw new Error(R(A, I));
       },
       __wbg__wbg_cb_unref_dcc1a90847f04c41: function(A) {
         A._wbg_cb_unref();
       },
       __wbg_addEventListener_4d0db17c671ea324: function() {
         return N(function(A, I, g, B) {
-          A.addEventListener(M(I, g), B);
+          A.addEventListener(R(I, g), B);
         }, arguments);
       },
       __wbg_addEventListener_8d3235978b9c69a8: function() {
         return N(function(A, I, g, B, E) {
-          A.addEventListener(M(I, g), B, E);
+          A.addEventListener(R(I, g), B, E);
         }, arguments);
       },
       __wbg_apply_a910804df6e1e433: function() {
@@ -819,7 +819,7 @@ function aA() {
         return q.__wrap(A);
       },
       __wbg_clipboarditem_new: function(A) {
-        return P.__wrap(A);
+        return z.__wrap(A);
       },
       __wbg_close_d3ed56b5763be5ae: function() {
         return N(function(A) {
@@ -846,7 +846,7 @@ function aA() {
       __wbg_error_757e9472f8410341: function(A, I) {
         let g, B;
         try {
-          g = A, B = I, console.error(M(A, I));
+          g = A, B = I, console.error(R(A, I));
         } finally {
           C.__wbindgen_free(g, B, 1);
         }
@@ -862,23 +862,23 @@ function aA() {
       },
       __wbg_getContext_635e36719cad2623: function() {
         return N(function(A, I, g) {
-          const B = A.getContext(M(I, g));
+          const B = A.getContext(R(I, g));
           return S(B) ? 0 : p(B);
         }, arguments);
       },
       __wbg_getRandomValues_436a51d0629d84e1: function() {
         return N(function(A, I) {
-          globalThis.crypto.getRandomValues(T(A, I));
+          globalThis.crypto.getRandomValues(t(A, I));
         }, arguments);
       },
       __wbg_getRandomValues_869eb80731672410: function() {
         return N(function(A, I) {
-          globalThis.crypto.getRandomValues(T(A, I));
+          globalThis.crypto.getRandomValues(t(A, I));
         }, arguments);
       },
       __wbg_getRandomValues_a608c4436c19407a: function() {
         return N(function(A, I) {
-          globalThis.crypto.getRandomValues(T(A, I));
+          globalThis.crypto.getRandomValues(t(A, I));
         }, arguments);
       },
       __wbg_getTime_f5a55efff2585d5d: function(A) {
@@ -967,7 +967,7 @@ function aA() {
         return I;
       },
       __wbg_ironerror_new: function(A) {
-        return z.__wrap(A);
+        return P.__wrap(A);
       },
       __wbg_isArray_e15a2ff68ffdbef2: function(A) {
         return Array.isArray(A);
@@ -1001,7 +1001,7 @@ function aA() {
       },
       __wbg_new_4059fb0406225e04: function() {
         return N(function(A, I) {
-          return new WebSocket(M(A, I));
+          return new WebSocket(R(A, I));
         }, arguments);
       },
       __wbg_new_617a8cdb8bb1130e: function() {
@@ -1009,7 +1009,7 @@ function aA() {
       },
       __wbg_new_820eb53f620ccf82: function() {
         return N(function(A, I) {
-          return new URL(M(A, I));
+          return new URL(R(A, I));
         }, arguments);
       },
       __wbg_new_83ca405eae412a62: function() {
@@ -1029,7 +1029,7 @@ function aA() {
         return new Uint32Array(VA(A, I));
       },
       __wbg_new_from_slice_9a868026ffa4208a: function(A, I) {
-        return new Uint8Array(T(A, I));
+        return new Uint8Array(t(A, I));
       },
       __wbg_new_typed_b01cb72a8af741a3: function(A, I) {
         try {
@@ -1049,22 +1049,22 @@ function aA() {
       },
       __wbg_new_with_event_init_dict_92dd01bedbb7ac30: function() {
         return N(function(A, I, g) {
-          return new CloseEvent(M(A, I), g);
+          return new CloseEvent(R(A, I), g);
         }, arguments);
       },
       __wbg_new_with_str_2d1292ac88699448: function() {
         return N(function(A, I) {
-          return new Request(M(A, I));
+          return new Request(R(A, I));
         }, arguments);
       },
       __wbg_new_with_str_and_init_4618dee4e950224f: function() {
         return N(function(A, I, g) {
-          return new Request(M(A, I), g);
+          return new Request(R(A, I), g);
         }, arguments);
       },
       __wbg_new_with_str_sequence_f79e461d58fdeacc: function() {
         return N(function(A, I, g) {
-          return new WebSocket(M(A, I), g);
+          return new WebSocket(R(A, I), g);
         }, arguments);
       },
       __wbg_new_with_u8_array_sequence_f380e3e783ae5617: function() {
@@ -1074,7 +1074,7 @@ function aA() {
       },
       __wbg_new_with_u8_clamped_array_and_sh_af3f0dee40638e18: function() {
         return N(function(A, I, g, B) {
-          return new ImageData(lA(A, I), g >>> 0, B >>> 0);
+          return new ImageData(WA(A, I), g >>> 0, B >>> 0);
         }, arguments);
       },
       __wbg_next_33784799010f1bbe: function(A) {
@@ -1108,7 +1108,7 @@ function aA() {
         return S(I) ? 0 : p(I);
       },
       __wbg_prototypesetcall_bc27214492979395: function(A, I, g) {
-        Uint8Array.prototype.set.call(T(A, I), g);
+        Uint8Array.prototype.set.call(t(A, I), g);
       },
       __wbg_push_2baf45db356cf468: function(A, I) {
         return A.push(I);
@@ -1128,19 +1128,19 @@ function aA() {
         return A.readyState;
       },
       __wbg_reason_832acaf5f4083b7b: function(A, I) {
-        const g = I.reason, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = I.reason, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg_removeEventListener_6e68185345978771: function() {
         return N(function(A, I, g, B) {
-          A.removeEventListener(M(I, g), B);
+          A.removeEventListener(R(I, g), B);
         }, arguments);
       },
       __wbg_resolve_0076e10020304ede: function(A) {
         return Promise.resolve(A);
       },
       __wbg_search_c401c3a62c560ce7: function(A, I) {
-        const g = I.search, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = I.search, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg_send_5420ae0bcef8c110: function() {
@@ -1150,14 +1150,14 @@ function aA() {
       },
       __wbg_send_b5bdd806efe4baf6: function() {
         return N(function(A, I, g) {
-          A.send(M(I, g));
+          A.send(R(I, g));
         }, arguments);
       },
       __wbg_session_new: function(A) {
-        return r.__wrap(A);
+        return v.__wrap(A);
       },
       __wbg_sessionterminationinfo_new: function(A) {
-        return e.__wrap(A);
+        return r.__wrap(A);
       },
       __wbg_setInterval_cbf1c35c6a692d37: function() {
         return N(function(A, I) {
@@ -1176,11 +1176,11 @@ function aA() {
       },
       __wbg_set_af5932e3f78b5648: function() {
         return N(function(A, I, g, B, E) {
-          A.set(M(I, g), M(B, E));
+          A.set(R(I, g), R(B, E));
         }, arguments);
       },
       __wbg_set_binaryType_21835bf0df8f70aa: function(A, I) {
-        A.binaryType = xA[I];
+        A.binaryType = jA[I];
       },
       __wbg_set_body_1fb0f1008bfc7df6: function(A, I) {
         A.body = I;
@@ -1195,22 +1195,22 @@ function aA() {
         A.height = I >>> 0;
       },
       __wbg_set_method_dcb32343247ec427: function(A, I, g) {
-        A.method = M(I, g);
+        A.method = R(I, g);
       },
       __wbg_set_once_8c45bbbfb71d1b34: function(A, I) {
         A.once = I !== 0;
       },
       __wbg_set_reason_b18f2b84e16d9b48: function(A, I, g) {
-        A.reason = M(I, g);
+        A.reason = R(I, g);
       },
       __wbg_set_search_de4e8694f3b52c24: function(A, I, g) {
-        A.search = M(I, g);
+        A.search = R(I, g);
       },
       __wbg_set_width_b0e1267db4b196b5: function(A, I) {
         A.width = I >>> 0;
       },
       __wbg_stack_3b0d974bbf31e44f: function(A, I) {
-        const g = I.stack, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = I.stack, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg_static_accessor_GLOBAL_266715b9d96ba635: function() {
@@ -1230,7 +1230,7 @@ function aA() {
         return S(A) ? 0 : p(A);
       },
       __wbg_statusText_bceed558320dd590: function(A, I) {
-        const g = I.statusText, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = I.statusText, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg_status_ce0a98d3c57125f3: function(A) {
@@ -1249,12 +1249,12 @@ function aA() {
         return A.toString();
       },
       __wbg_url_7bfada5c2297bc70: function(A, I) {
-        const g = I.url, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+        const g = I.url, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
         Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
       },
       __wbg_userAgent_cde4c65cc98db425: function() {
         return N(function(A, I) {
-          const g = I.userAgent, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = R;
+          const g = I.userAgent, B = F(g, C.__wbindgen_malloc, C.__wbindgen_realloc), E = M;
           Y().setInt32(A + 4, E, true), Y().setInt32(A + 0, B, true);
         }, arguments);
       },
@@ -1292,7 +1292,10 @@ function aA() {
         return A;
       },
       __wbindgen_generic_0000000000000009: function(A, I) {
-        return M(A, I);
+        return R(A, I);
+      },
+      __wbindgen_generic_000000000000000a: function(A) {
+        return BigInt.asUintN(64, A);
       },
       __wbindgen_init_externref_table: function() {
         const A = C.__wbindgen_externrefs, I = A.grow(4);
@@ -1327,7 +1330,7 @@ function pA(Q, A, I, g) {
 function dA(Q, A, I, g, B) {
   C.wasm_bindgen__convert__closures_____invoke__h45e93a08182a7336(Q, A, I, g, B);
 }
-const xA = ["blob", "arraybuffer"], $ = typeof FinalizationRegistry > "u" ? { register: () => {
+const jA = ["blob", "arraybuffer"], $ = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
 } } : new FinalizationRegistry((Q) => C.__wbg_clipboarddata_free(Q, 1)), wA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
@@ -1341,11 +1344,11 @@ const xA = ["blob", "arraybuffer"], $ = typeof FinalizationRegistry > "u" ? { re
 }, unregister: () => {
 } } : new FinalizationRegistry((Q) => C.__wbg_inputtransaction_free(Q, 1)), kA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
-} } : new FinalizationRegistry((Q) => C.__wbg_ironerror_free(Q, 1)), RA = typeof FinalizationRegistry > "u" ? { register: () => {
+} } : new FinalizationRegistry((Q) => C.__wbg_ironerror_free(Q, 1)), MA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
 } } : new FinalizationRegistry((Q) => C.__wbg_rdcleanpathdetails_free(Q, 1)), FA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
-} } : new FinalizationRegistry((Q) => C.__wbg_rdpfile_free(Q, 1)), MA = typeof FinalizationRegistry > "u" ? { register: () => {
+} } : new FinalizationRegistry((Q) => C.__wbg_rdpfile_free(Q, 1)), RA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
 } } : new FinalizationRegistry((Q) => C.__wbg_session_free(Q, 1)), IA = typeof FinalizationRegistry > "u" ? { register: () => {
 }, unregister: () => {
@@ -1359,7 +1362,7 @@ function p(Q) {
 function YA(Q) {
   if (typeof Q == "number" && (Q >= 1114112 || Q >= 55296 && Q < 57344)) throw new Error(`expected a valid Unicode scalar value, found ${Q}`);
 }
-function x(Q, A) {
+function j(Q, A) {
   if (!(Q instanceof A))
     throw new Error(`expected instance of ${A.name}`);
 }
@@ -1403,7 +1406,7 @@ function QA(Q) {
   return Q instanceof Error ? `${Q.name}: ${Q.message}
 ${Q.stack}` : g;
 }
-function jA(Q, A) {
+function lA(Q, A) {
   Q = Q >>> 0;
   const I = Y(), g = [];
   for (let B = Q; B < Q + 4 * A; B += 4)
@@ -1411,31 +1414,31 @@ function jA(Q, A) {
   return C.__externref_drop_slice(Q, A), g;
 }
 function VA(Q, A) {
-  return Q = Q >>> 0, WA().subarray(Q / 4, Q / 4 + A);
+  return Q = Q >>> 0, xA().subarray(Q / 4, Q / 4 + A);
 }
-function T(Q, A) {
-  return Q = Q >>> 0, W().subarray(Q / 1, Q / 1 + A);
+function t(Q, A) {
+  return Q = Q >>> 0, x().subarray(Q / 1, Q / 1 + A);
 }
-function lA(Q, A) {
-  return Q = Q >>> 0, tA().subarray(Q / 1, Q / 1 + A);
+function WA(Q, A) {
+  return Q = Q >>> 0, TA().subarray(Q / 1, Q / 1 + A);
 }
 let d = null;
 function Y() {
   return (d === null || d.buffer.detached === true || d.buffer.detached === void 0 && d.buffer !== C.memory.buffer) && (d = new DataView(C.memory.buffer)), d;
 }
-function M(Q, A) {
+function R(Q, A) {
   return mA(Q >>> 0, A);
 }
 let m = null;
-function WA() {
+function xA() {
   return (m === null || m.byteLength === 0) && (m = new Uint32Array(C.memory.buffer)), m;
 }
 let O = null;
-function W() {
+function x() {
   return (O === null || O.byteLength === 0) && (O = new Uint8Array(C.memory.buffer)), O;
 }
 let X = null;
-function tA() {
+function TA() {
   return (X === null || X.byteLength === 0) && (X = new Uint8ClampedArray(C.memory.buffer)), X;
 }
 function N(Q, A) {
@@ -1464,17 +1467,17 @@ function Z(Q, A, I) {
     --g.cnt === 0 && (C.__wbindgen_destroy_closure(g.a, g.b), g.a = 0, JA.unregister(g));
   }, JA.register(B, g, g), B;
 }
-function TA(Q, A) {
+function tA(Q, A) {
   const I = A(Q.length * 1, 1) >>> 0;
-  return W().set(Q, I / 1), R = Q.length, I;
+  return x().set(Q, I / 1), M = Q.length, I;
 }
 function F(Q, A, I) {
   if (I === void 0) {
     const i = f.encode(Q), w = A(i.length, 1) >>> 0;
-    return W().subarray(w, w + i.length).set(i), R = i.length, w;
+    return x().subarray(w, w + i.length).set(i), M = i.length, w;
   }
   let g = Q.length, B = A(g, 1) >>> 0;
-  const E = W();
+  const E = x();
   let D = 0;
   for (; D < g; D++) {
     const i = Q.charCodeAt(D);
@@ -1483,10 +1486,10 @@ function F(Q, A, I) {
   }
   if (D !== g) {
     D !== 0 && (Q = Q.slice(D)), B = I(B, g, g = D + Q.length * 3, 1) >>> 0;
-    const i = W().subarray(B + D, B + g), w = f.encodeInto(Q, i);
+    const i = x().subarray(B + D, B + g), w = f.encodeInto(Q, i);
     D += w.written, B = I(B, g, D, 1) >>> 0;
   }
-  return R = D, B;
+  return M = D, B;
 }
 function s(Q) {
   const A = C.__wbindgen_externrefs.get(Q);
@@ -1497,7 +1500,7 @@ u.decode();
 const bA = 2146435072;
 let gA = 0;
 function mA(Q, A) {
-  return gA += A, gA >= bA && (u = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }), u.decode(), gA = A), u.decode(W().subarray(Q, Q + A));
+  return gA += A, gA >= bA && (u = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }), u.decode(), gA = A), u.decode(x().subarray(Q, Q + A));
 }
 const f = new TextEncoder();
 "encodeInto" in f || (f.encodeInto = function(Q, A) {
@@ -1507,7 +1510,7 @@ const f = new TextEncoder();
     written: I.length
   };
 });
-let R = 0, C;
+let M = 0, C;
 function OA(Q, A) {
   return C = Q.exports, d = null, m = null, O = null, X = null, C.__wbindgen_start(), C;
 }
@@ -1548,10 +1551,10 @@ async function fA(Q) {
   const { instance: I, module: g } = await XA(await Q, A);
   return OA(I);
 }
-const PA = "avc1.640033";
-function hA() {
+const zA = "avc1.640033";
+function cA() {
   return {
-    codec: PA,
+    codec: zA,
     optimizeForLatency: true,
     hardwareAcceleration: "no-preference",
     colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: true }
@@ -1561,7 +1564,7 @@ async function EI() {
   if (typeof VideoDecoder > "u" || typeof EncodedVideoChunk > "u")
     return false;
   try {
-    return (await VideoDecoder.isConfigSupported(hA())).supported === true;
+    return (await VideoDecoder.isConfigSupported(cA())).supported === true;
   } catch {
     return false;
   }
@@ -1664,7 +1667,7 @@ const _J = class _J {
   close() {
     this.closed = true, this.stopWatchdog();
     for (const A of [...this.surfaces.values(), ...this.retiring])
-      v(A.decoder);
+      e(A.decoder);
     this.surfaces.clear(), this.retiring.clear(), this.waitingForKey.clear(), this.stats.pending = 0, this.pendingBytes = 0, this.clearReadbacks(), this.canvas = null;
   }
   /** Releases streams as soon as their surfaces end, including when no later H.264 frame arrives. */
@@ -1705,7 +1708,7 @@ const _J = class _J {
       }),
       pending: /* @__PURE__ */ new Map()
     };
-    return I.decoder.configure(hA()), this.surfaces.set(A, I), I;
+    return I.decoder.configure(cA()), this.surfaces.set(A, I), I;
   }
   /** The server is done with a surface: its decoder closes once the frames given to it are out. */
   retire(A) {
@@ -1713,7 +1716,7 @@ const _J = class _J {
     if (I === void 0)
       return;
     if (this.surfaces.delete(A), I.pending.size === 0) {
-      v(I.decoder);
+      e(I.decoder);
       return;
     }
     this.retiring.add(I);
@@ -1721,7 +1724,7 @@ const _J = class _J {
       if (this.retiring.delete(I)) {
         for (const B of [...I.pending.values()])
           this.settle(I, B), this.stats.dropped++, B.done(B.frame.id, null);
-        v(I.decoder);
+        e(I.decoder);
       }
     };
     try {
@@ -1798,17 +1801,17 @@ const _J = class _J {
     const w = i.reduce((k, H) => k + H.width * H.height * 4, 0), o = new Uint8Array(w);
     if (i.length === 0)
       return o;
-    let [a, U, c, V] = [1 / 0, 1 / 0, -1 / 0, -1 / 0];
+    let [a, U, h, V] = [1 / 0, 1 / 0, -1 / 0, -1 / 0];
     for (const k of i)
-      a = Math.min(a, k.x), U = Math.min(U, k.y), c = Math.max(c, k.x + k.width), V = Math.max(V, k.y + k.height);
-    const L = { x: a, y: U, width: c - a, height: V - U };
+      a = Math.min(a, k.x), U = Math.min(U, k.y), h = Math.max(h, k.x + k.width), V = Math.max(V, k.y + k.height);
+    const L = { x: a, y: U, width: h - a, height: V - U };
     if (i.length === 1)
       return await this.readBox(A, g, L, o), o;
     if (L.width * L.height * 4 > w * _J.BOX_WASTE) {
       let k = 0;
       for (const H of i) {
-        const l = H.width * H.height * 4;
-        await this.readBox(A, g, H, o.subarray(k, k + l)), k += l;
+        const W = H.width * H.height * 4;
+        await this.readBox(A, g, H, o.subarray(k, k + W)), k += W;
       }
       return o;
     }
@@ -1817,8 +1820,8 @@ const _J = class _J {
     let EA = 0;
     for (const k of i) {
       const H = k.width * 4;
-      for (let l = 0; l < k.height; l++) {
-        const DA = ((k.y - L.y + l) * L.width + (k.x - L.x)) * 4;
+      for (let W = 0; W < k.height; W++) {
+        const DA = ((k.y - L.y + W) * L.width + (k.x - L.x)) * 4;
         o.set(CA.subarray(DA, DA + H), EA), EA += H;
       }
     }
@@ -1881,7 +1884,7 @@ const _J = class _J {
     this.failed = A, this.stopWatchdog();
     const I = [...this.surfaces.values(), ...this.retiring], g = I.flatMap((B) => [...B.pending.values()]);
     for (const B of I)
-      v(B.decoder);
+      e(B.decoder);
     this.surfaces.clear(), this.retiring.clear(), this.waitingForKey.clear(), this.stats.pending = 0, this.pendingBytes = 0, this.clearReadbacks(), this.canvas = null, (_b = (_a = this.options).onFailure) == null ? void 0 : _b.call(_a, A);
     for (const { frame: B, done: E } of g)
       E(B.id, null, A);
@@ -1956,7 +1959,7 @@ class UA {
     }
   }
 }
-function v(Q) {
+function e(Q) {
   if (Q.state !== "closed")
     try {
       Q.close();
@@ -1993,19 +1996,19 @@ const DI = {
    */
   RANGE: 2
 };
-function zA(Q) {
+function PA(Q) {
   return new G("files_available_callback", Q);
 }
 function nA(Q) {
   return new G("file_contents_request_callback", Q);
 }
-function rA(Q) {
+function vA(Q) {
   return new G("file_contents_response_callback", Q);
 }
-function eA(Q) {
+function rA(Q) {
   return new G("lock_callback", Q);
 }
-function vA(Q) {
+function eA(Q) {
   return new G("unlock_callback", Q);
 }
 function uA(Q) {
@@ -2064,7 +2067,7 @@ class gI {
     this.finalized || (this.finalized = true, this.chunks = []);
   }
 }
-class cA {
+class hA {
   constructor() {
     __publicField(this, "name", "blob");
   }
@@ -2110,7 +2113,7 @@ class BI {
     }
   }
 }
-const _t = class _t {
+const _T = class _T {
   constructor(A, I, g) {
     __publicField(this, "name", "opfs");
     /** Sequence counter for generating unique temp file names. */
@@ -2125,7 +2128,7 @@ const _t = class _t {
    */
   static async create(A, I) {
     const g = I ?? `s-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, B = await A.getDirectoryHandle("ironrdp-transfers", { create: true }), E = await B.getDirectoryHandle(g, { create: true });
-    return _t.cleanupStale(B, g), new _t(A, E, g);
+    return _T.cleanupStale(B, g), new _T(A, E, g);
   }
   // 24 hours
   /**
@@ -2146,7 +2149,7 @@ const _t = class _t {
         if (!E)
           continue;
         const D = Number(E[1]);
-        if (g - D > _t.STALE_SESSION_THRESHOLD_MS)
+        if (g - D > _T.STALE_SESSION_THRESHOLD_MS)
           try {
             await A.removeEntry(B, { recursive: true });
           } catch {
@@ -2203,8 +2206,8 @@ const _t = class _t {
   }
 };
 /** Maximum age (in milliseconds) before a session directory is considered stale. */
-__publicField(_t, "STALE_SESSION_THRESHOLD_MS", 1440 * 60 * 1e3);
-let t = _t;
+__publicField(_T, "STALE_SESSION_THRESHOLD_MS", 1440 * 60 * 1e3);
+let T = _T;
 function QI(Q) {
   let A = Q.replace(/[\u0000-\u001f]/g, "");
   A = A.replace(/[/\\]/g, "_"), A = A.replace(/^\.+/, ""), A.length === 0 && (A = "unnamed");
@@ -2219,19 +2222,19 @@ function QI(Q) {
 async function CI(Q = "auto", A) {
   var _a, _b;
   if (Q === "blob")
-    return new cA();
+    return new hA();
   if (typeof ((_b = (_a = globalThis.navigator) == null ? void 0 : _a.storage) == null ? void 0 : _b.getDirectory) == "function")
     try {
       const I = await navigator.storage.getDirectory();
-      if (await t.probe(I))
-        return t.create(I, A);
+      if (await T.probe(I))
+        return T.create(I, A);
       console.debug("OPFS probe failed (createWritable not functional), falling back to blob storage");
     } catch (I) {
       console.debug("OPFS unavailable, falling back to blob storage:", I);
     }
-  return new cA();
+  return new hA();
 }
-const _h = class _h {
+const _c = class _c {
   constructor(A) {
     __publicField(this, "session");
     __publicField(this, "chunkSize");
@@ -2342,13 +2345,13 @@ const _h = class _h {
    */
   getBuilderExtensions() {
     return [
-      zA(
+      PA(
         (A, I) => this.handleFilesAvailable(A, I)
       ),
       nA((A) => this.handleFileContentsRequest(A)),
-      rA((A) => this.handleFileContentsResponse(A)),
-      eA((A) => this.handleLock(A)),
-      vA((A) => this.handleUnlock(A)),
+      vA((A) => this.handleFileContentsResponse(A)),
+      rA((A) => this.handleLock(A)),
+      eA((A) => this.handleUnlock(A)),
       uA((A) => this.handleLocksExpired(A)),
       _A((A) => this.handleFormatListResponse(A))
     ];
@@ -2525,7 +2528,7 @@ const _h = class _h {
    */
   uploadFiles(A) {
     this.uploadState !== void 0 && this.supersedeUpload(), this.retainedFiles = void 0;
-    const I = _h.normalizeToDroppedFiles(A), g = /* @__PURE__ */ new Map();
+    const I = _c.normalizeToDroppedFiles(A), g = /* @__PURE__ */ new Map();
     for (let w = 0; w < I.length; w++)
       g.set(w, this.generateStreamId());
     const B = I.map((w) => ({
@@ -2601,7 +2604,7 @@ const _h = class _h {
       this.pasteAckTimeout = void 0;
       const A = this.uploadState;
       A !== void 0 && A.isRePaste !== true ? this.failPendingUpload("The remote did not request the files in time, so the paste was not completed") : this.resumeUploadMonitoring();
-    }, _h.PASTE_ACK_TIMEOUT_MS);
+    }, _c.PASTE_ACK_TIMEOUT_MS);
   }
   /** Disarm the paste-acknowledgment watchdog, if armed. */
   clearPasteAckWatchdog() {
@@ -2619,7 +2622,7 @@ const _h = class _h {
       this.uploadInactivityTimeout = void 0;
       const A = this.uploadState;
       A !== void 0 && A.isRePaste !== true && this.failPendingUpload("The remote stopped requesting the files, so the paste did not complete");
-    }, _h.UPLOAD_INACTIVITY_TIMEOUT_MS);
+    }, _c.UPLOAD_INACTIVITY_TIMEOUT_MS);
   }
   /** Disarm the upload inactivity watchdog, if armed. */
   clearUploadInactivityWatchdog() {
@@ -2756,7 +2759,7 @@ const _h = class _h {
    * ```
    */
   async handleDrop(A) {
-    var _a, _b, _c;
+    var _a, _b, _c2;
     A.preventDefault();
     const I = [];
     if ((_a = A.dataTransfer) == null ? void 0 : _a.items) {
@@ -2780,7 +2783,7 @@ const _h = class _h {
           size: E.size,
           lastModified: E.lastModified
         });
-    } else if ((_c = A.dataTransfer) == null ? void 0 : _c.files)
+    } else if ((_c2 = A.dataTransfer) == null ? void 0 : _c2.files)
       for (const g of Array.from(A.dataTransfer.files))
         I.push({
           file: g,
@@ -2807,10 +2810,10 @@ const _h = class _h {
    * entries into `results`.
    */
   async traverseEntry(A, I, g, B) {
-    if (!(g.length >= _h.MAX_DIRECTORY_ENTRIES)) {
-      if (B > _h.MAX_DIRECTORY_DEPTH) {
+    if (!(g.length >= _c.MAX_DIRECTORY_ENTRIES)) {
+      if (B > _c.MAX_DIRECTORY_DEPTH) {
         console.warn(
-          `Skipping "${A.name}": directory depth exceeds ${_h.MAX_DIRECTORY_DEPTH}`
+          `Skipping "${A.name}": directory depth exceeds ${_c.MAX_DIRECTORY_DEPTH}`
         );
         return;
       }
@@ -2835,7 +2838,7 @@ const _h = class _h {
           path: I,
           isDirectory: true
         });
-        const D = A.createReader(), i = await _h.readAllDirectoryEntries(D);
+        const D = A.createReader(), i = await _c.readAllDirectoryEntries(D);
         for (const w of i)
           await this.traverseEntry(w, E, g, B + 1);
       }
@@ -2887,8 +2890,8 @@ const _h = class _h {
     this.failPendingUpload("Upload interrupted: the remote clipboard changed");
     const g = A.map((B) => ({
       ...B,
-      name: _h.sanitizeFileName(B.name),
-      path: B.path !== void 0 ? _h.sanitizePath(B.path) : void 0
+      name: _c.sanitizeFileName(B.name),
+      path: B.path !== void 0 ? _c.sanitizePath(B.path) : void 0
     }));
     this.availableFiles = g, this.clipDataId = I, this.emit("files-available", g);
   }
@@ -2957,40 +2960,40 @@ const _h = class _h {
         var _a;
         o.abort(), this.uploadState !== void 0 && (this.uploadState.activeReaders.delete(A.streamId), this.uploadState.readerTimeouts.delete(A.streamId)), this.sendSubmitFileContents(A.streamId, true, new Uint8Array());
         const U = {
-          message: `File read timeout after ${_h.FILE_READER_TIMEOUT_MS / 1e3}s`,
+          message: `File read timeout after ${_c.FILE_READER_TIMEOUT_MS / 1e3}s`,
           transferId: (_a = this.uploadState) == null ? void 0 : _a.transferIds.get(A.index),
           fileIndex: A.index,
           fileName: D.name,
           direction: "upload"
         };
         this.emit("error", U), this.uploadState !== void 0 && (this.uploadState.failedFiles.add(A.index), this.uploadState.completedFiles.add(A.index), this.uploadState.completedFiles.size >= this.uploadState.expectedFileCount && this.finishUploadBatch(this.uploadState));
-      }, _h.FILE_READER_TIMEOUT_MS);
+      }, _c.FILE_READER_TIMEOUT_MS);
       I.readerTimeouts.set(A.streamId, a), o.onload = () => {
         if (this.uploadState !== void 0) {
           this.uploadState.activeReaders.delete(A.streamId);
-          const c = this.uploadState.readerTimeouts.get(A.streamId);
-          c !== void 0 && (clearTimeout(c), this.uploadState.readerTimeouts.delete(A.streamId));
+          const h = this.uploadState.readerTimeouts.get(A.streamId);
+          h !== void 0 && (clearTimeout(h), this.uploadState.readerTimeouts.delete(A.streamId));
         }
         const U = new Uint8Array(o.result);
         if (this.sendSubmitFileContents(A.streamId, false, U), this.uploadState !== void 0) {
-          const c = (this.uploadState.bytesServed.get(A.index) ?? 0) + U.length;
-          this.uploadState.bytesServed.set(A.index, c);
+          const h = (this.uploadState.bytesServed.get(A.index) ?? 0) + U.length;
+          this.uploadState.bytesServed.set(A.index, h);
           const V = this.uploadState.transferIds.get(A.index) ?? -1, L = {
             transferId: V,
             fileIndex: A.index,
             fileName: D.name,
-            bytesTransferred: c,
+            bytesTransferred: h,
             totalBytes: i.size,
-            percentage: i.size === 0 ? 100 : Math.min(c / i.size * 100, 100)
+            percentage: i.size === 0 ? 100 : Math.min(h / i.size * 100, 100)
           };
-          this.emit("upload-progress", L), c >= i.size && this.markUploadFileComplete(A.index, i, V);
+          this.emit("upload-progress", L), h >= i.size && this.markUploadFileComplete(A.index, i, V);
         }
       }, o.onerror = () => {
         var _a, _b;
         if (this.uploadState !== void 0) {
           this.uploadState.activeReaders.delete(A.streamId);
-          const c = this.uploadState.readerTimeouts.get(A.streamId);
-          c !== void 0 && (clearTimeout(c), this.uploadState.readerTimeouts.delete(A.streamId));
+          const h = this.uploadState.readerTimeouts.get(A.streamId);
+          h !== void 0 && (clearTimeout(h), this.uploadState.readerTimeouts.delete(A.streamId));
         }
         if (((_a = this.uploadState) == null ? void 0 : _a.failedFiles.has(A.index)) === true)
           return;
@@ -3076,7 +3079,7 @@ const _h = class _h {
         return;
       }
       const g = new DataView(A.data.buffer, A.data.byteOffset, A.data.byteLength), B = Number(g.getBigUint64(0, true));
-      if (B > _h.MAX_FILE_SIZE) {
+      if (B > _c.MAX_FILE_SIZE) {
         this.activeDownloads.delete(A.streamId), this.abortWriteHandle(I);
         const E = {
           message: `File size ${(B / (1024 * 1024 * 1024)).toFixed(2)}GB exceeds maximum download limit of 2GB`,
@@ -3109,7 +3112,7 @@ const _h = class _h {
   initWriteHandleAndRequestFirstChunk(A) {
     A.writeHandleReady = (async () => {
       try {
-        const I = (async () => (await this.ensureStorageBackend()).createWriteHandle(A.fileInfo.name, A.expectedSize ?? 0))(), g = _h.WRITE_HANDLE_INIT_TIMEOUT_MS, B = await Promise.race([
+        const I = (async () => (await this.ensureStorageBackend()).createWriteHandle(A.fileInfo.name, A.expectedSize ?? 0))(), g = _c.WRITE_HANDLE_INIT_TIMEOUT_MS, B = await Promise.race([
           I,
           new Promise(
             (E, D) => setTimeout(() => D(new Error(`Storage init timed out after ${g / 1e3}s`)), g)
@@ -3295,9 +3298,9 @@ const _h = class _h {
   }
 };
 /** Maximum file size for downloads (2GB) to prevent browser out-of-memory errors */
-__publicField(_h, "MAX_FILE_SIZE", 2 * 1024 * 1024 * 1024);
+__publicField(_c, "MAX_FILE_SIZE", 2 * 1024 * 1024 * 1024);
 /** Timeout for FileReader operations (60 seconds) to prevent stalled uploads */
-__publicField(_h, "FILE_READER_TIMEOUT_MS", 60 * 1e3);
+__publicField(_c, "FILE_READER_TIMEOUT_MS", 60 * 1e3);
 /**
  * How long to keep clipboard monitoring suppressed after advertising an upload
  * while waiting for the remote to pull the files (first FileContentsRequest),
@@ -3307,7 +3310,7 @@ __publicField(_h, "FILE_READER_TIMEOUT_MS", 60 * 1e3);
  * clobbered), the watchdog resumes monitoring and fails the upload so its state
  * cannot wedge later uploads.
  */
-__publicField(_h, "PASTE_ACK_TIMEOUT_MS", 60 * 1e3);
+__publicField(_c, "PASTE_ACK_TIMEOUT_MS", 60 * 1e3);
 /**
  * Upload inactivity window. After the remote starts pulling, each FileContentsRequest
  * resets this; if pulls then stop for this long -- e.g. the remote grabbed the
@@ -3315,19 +3318,19 @@ __publicField(_h, "PASTE_ACK_TIMEOUT_MS", 60 * 1e3);
  * upload is failed so `uploadState` is released and later uploads aren't wedged. A
  * slow-but-progressing transfer keeps resetting it, so it is never killed.
  */
-__publicField(_h, "UPLOAD_INACTIVITY_TIMEOUT_MS", 60 * 1e3);
+__publicField(_c, "UPLOAD_INACTIVITY_TIMEOUT_MS", 60 * 1e3);
 /** Timeout for storage backend write handle initialization (30 seconds). */
-__publicField(_h, "WRITE_HANDLE_INIT_TIMEOUT_MS", 30 * 1e3);
+__publicField(_c, "WRITE_HANDLE_INIT_TIMEOUT_MS", 30 * 1e3);
 /** Maximum recursion depth when traversing dropped directories. */
-__publicField(_h, "MAX_DIRECTORY_DEPTH", 32);
+__publicField(_c, "MAX_DIRECTORY_DEPTH", 32);
 /** Maximum total entries (files + directories) collected from a single drop. */
-__publicField(_h, "MAX_DIRECTORY_ENTRIES", 1e3);
-let h = _h;
+__publicField(_c, "MAX_DIRECTORY_ENTRIES", 1e3);
+let c = _c;
 async function kI(Q, A, I) {
   await fA(A === void 0 ? void 0 : { module_or_path: A }), KA(Q, I);
 }
-const RI = {
-  DesktopSize: j,
+const MI = {
+  DesktopSize: l,
   InputTransaction: _,
   SessionBuilder: y,
   ClipboardData: q,
@@ -3336,7 +3339,7 @@ const RI = {
 function FI(Q) {
   return new G("pcb", Q);
 }
-function MI(Q, A = "enhanced") {
+function RI(Q, A = "enhanced") {
   if (Q.trim() === "")
     throw new Error("vmconnect requires a VM ID");
   const I = A === "enhanced" ? `${Q};EnhancedMode=1` : Q;
@@ -3354,10 +3357,10 @@ function JI(Q) {
 function UI(Q) {
   return new G("drive_redirection", Q);
 }
-function cI(Q) {
+function hI(Q) {
   return new G("audio_input", Q);
 }
-function hI(Q) {
+function cI(Q) {
   const A = Q instanceof Uint8Array ? Q : new Uint8Array(Q.buffer, Q.byteOffset, Q.byteLength);
   return new G("audio_input_data", A);
 }
@@ -3391,28 +3394,28 @@ function pI(Q) {
 function dI(Q) {
   return new G("enable_standard_rdp_security", Q);
 }
-function xI(Q) {
+function jI(Q) {
   return new G("enable_server_pointer", Q);
 }
-function jI(Q) {
+function lI(Q) {
   return new G("legacy_graphics", Q);
 }
 function VI(Q) {
   return new G("performance_flags", Q);
 }
-function lI(Q) {
+function WI(Q) {
   return new G("desktop_scale_factor", Q);
 }
-function WI(Q) {
+function xI(Q) {
   return new G("color_depth", Q);
 }
-function tI(Q) {
+function TI(Q) {
   return new G(
     "monitor_layout",
     Q.flatMap((A) => [A.left, A.top, A.right, A.bottom, A.primary ? 1 : 0])
   );
 }
-function TI(Q) {
+function tI(Q) {
   const A = (I) => {
     const g = [];
     for (let B = 0; B + 4 < I.length; B += 5)
@@ -3434,17 +3437,17 @@ function mI(Q) {
   return new G("keyboard_layout", Q);
 }
 export {
-  RI as Backend,
-  cA as BlobStorageBackend,
+  MI as Backend,
+  hA as BlobStorageBackend,
   b as FileContentsFlags,
-  t as OpfsStorageBackend,
+  T as OpfsStorageBackend,
   iI as PrinterDriverName,
   DI as RDCleanPathErrorCode,
   iA as RdpFile,
-  h as RdpFileTransferProvider,
+  c as RdpFileTransferProvider,
   J as WebCodecsH264Decoder,
-  cI as audioInput,
-  hI as audioInputData,
+  hI as audioInput,
+  cI as audioInputData,
   JI as audioPlayback,
   KI as camera,
   aI as cameraH264,
@@ -3452,17 +3455,17 @@ export {
   LI as cameraSample,
   HI as cameraWanted,
   bI as clientName,
-  WI as colorDepth,
-  lI as desktopScaleFactor,
+  xI as colorDepth,
+  WI as desktopScaleFactor,
   CI as detectStorageBackend,
   yI as displayControl,
   UI as driveRedirection,
   pI as enableCredssp,
-  xI as enableServerPointer,
+  jI as enableServerPointer,
   dI as enableStandardRdpSecurity,
   nA as fileContentsRequestCallback,
-  rA as fileContentsResponseCallback,
-  zA as filesAvailableCallback,
+  vA as fileContentsResponseCallback,
+  PA as filesAvailableCallback,
   sI as graphicsPipeline,
   YI as h264Decoder,
   EI as h264Supported,
@@ -3470,11 +3473,11 @@ export {
   II as initiateFileCopy,
   qI as kdcProxyUrl,
   mI as keyboardLayout,
-  jI as legacyGraphics,
-  eA as lockCallback,
+  lI as legacyGraphics,
+  rA as lockCallback,
   uA as locksExpiredCallback,
-  tI as monitorLayout,
-  TI as monitorLayoutCallback,
+  TI as monitorLayout,
+  tI as monitorLayoutCallback,
   ZI as outboundMessageSizeLimit,
   VI as performanceFlags,
   FI as preConnectionBlob,
@@ -3484,6 +3487,6 @@ export {
   GI as printerName,
   $A as requestFileContents,
   AI as submitFileContents,
-  vA as unlockCallback,
-  MI as vmConnect
+  eA as unlockCallback,
+  RI as vmConnect
 };

@@ -6,6 +6,7 @@ import { test } from 'node:test'
 const require = createRequire(import.meta.url)
 const { build } = require(process.env.PADDY_RDP_ESBUILD ?? 'esbuild')
 const source = fileURLToPath(new URL('../rdp-plugin/src/desktop.service.ts', import.meta.url))
+const clipboardSource = fileURLToPath(new URL('../rdp-plugin/src/clipboard.ts', import.meta.url))
 
 const fake = {
     '@angular/core': 'export const Injectable = () => type => type, Component = Injectable, NgZone = class {}, ChangeDetectionStrategy = {}, ViewEncapsulation = {}',
@@ -22,16 +23,30 @@ const fake = {
 }
 
 const result = await build({
-    entryPoints: [source], bundle: true, platform: 'node', format: 'esm', write: false,
+    stdin: {
+        resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+        contents: `export { RemoteDesktopService } from ${JSON.stringify(source)}
+                   export { setUpClipboard } from ${JSON.stringify(clipboardSource)}`,
+    },
+    bundle: true, platform: 'node', format: 'esm', write: false,
     external: ['electron', '@electron/remote', 'tabby-terminal/package.json'], loader: { '.py': 'text' },
     logLevel: 'silent', tsconfigRaw: { compilerOptions: { experimentalDecorators: true } },
     plugins: [{ name: 'host-edges', setup(build) {
         build.onResolve({ filter: /^(?:@angular|@tauri-apps|tabby-|rxjs$|semver$)/ }, args =>
             Object.hasOwn(fake, args.path) ? { path: args.path, namespace: 'host-edge' } : undefined)
         build.onLoad({ filter: /.*/, namespace: 'host-edge' }, args => ({ contents: fake[args.path] }))
+        build.onResolve({ filter: /^\.\/desktopPolicy$/ }, args =>
+            args.importer === clipboardSource ? { path: args.path, namespace: 'clipboard-policy-fixture' } : undefined)
+        build.onLoad({ filter: /.*/, namespace: 'clipboard-policy-fixture' }, () => ({
+            contents: `export const scalarObservation = value => value
+                       export const desktopPolicy = (op, mode, hooked) => {
+                           if (op !== 'clipboard_setup' || mode !== 'both' || !hooked) throw Error('Unexpected clipboard policy input')
+                           return { mode: 'both', stop: false, disable: false }
+                       }`,
+        }))
     } }],
 })
-const { RemoteDesktopService } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64'))
+const { RemoteDesktopService, setUpClipboard } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64'))
 
 test('the Paddy connection mounts the element with native clipboard support', async () => {
     const service = Object.create(RemoteDesktopService.prototype)
@@ -63,4 +78,60 @@ test('the Paddy connection mounts the element with native clipboard support', as
     } finally {
         delete globalThis.document
     }
+})
+
+test('manual clipboard recovery stays bound to the offer shown in Paddy', async () => {
+    const held = Promise.withResolvers()
+    const writes = []
+    const notices = []
+    let update
+    let data
+    let copied = 0
+    const setCopy = value => {
+        data = value
+        update()
+    }
+    const provider = {}
+    const { pendingCopy } = setUpClipboard({
+        enableFileTransfer(provider) {
+            provider.onUploadStarted = () => {}
+            provider.onUploadFinished = () => {}
+        },
+        setEnableClipboard() {},
+        onClipboardRemoteUpdateCallback(callback) { update = callback },
+        hasRemoteClipboardData: () => data !== undefined,
+        async saveRemoteClipboardData(current) {
+            const payload = data
+            if (payload === 'old copy') await held.promise
+            if (!current()) throw Error('retired copy')
+            writes.push(payload)
+            setCopy(undefined)
+        },
+    }, provider, 'both', () => true, {
+        receiving: () => true,
+        offer(message, copy) { notices.push([message, copy]) },
+        clear() {},
+        copied() { copied++ },
+    })
+
+    setCopy('old copy')
+    const oldAction = pendingCopy()
+    assert.equal(notices[0][1], oldAction)
+    const saving = oldAction()
+    assert.deepEqual(writes, [])
+    setCopy(undefined)
+    assert.equal(pendingCopy(), undefined)
+    setCopy('fresh copy')
+    const freshAction = pendingCopy()
+    assert.notEqual(freshAction, oldAction, 'the newer offer needs its own action')
+
+    await oldAction()
+    held.resolve()
+    await saving
+    assert.deepEqual(writes, [], 'the retired action cannot write the old or fresh payload')
+    assert.deepEqual(notices.map(([message]) => message), Array(2).fill('A copy from the remote desktop is ready.'))
+    await freshAction()
+    assert.deepEqual(writes, ['fresh copy'])
+    assert.equal(copied, 1)
+    assert.equal(pendingCopy(), undefined)
 })

@@ -140,34 +140,38 @@ function setUpClipboardRecovery (ui: ClipboardComponent, recovery: ClipboardReco
         return undefined
     }
     const canCopy = () => recovery.receiving() && hasCopy()
-    const copy = async () => {
+    let pending: (() => Promise<void>) | undefined
+    ui.onClipboardRemoteUpdateCallback(() => {
         if (!canCopy()) {
+            pending = undefined
+            recovery.clear()
             return
         }
-        try {
-            await save(recovery.receiving)
-        } catch (error) {
-            if (typeof error === 'object' && error !== null && 'clipboardWriteBusy' in error && error.clipboardWriteBusy === true) {
+        const current = () => pending === copy && canCopy()
+        const copy = async () => {
+            if (!current()) {
                 return
             }
-            if (canCopy()) {
-                recovery.offer("Couldn't write to this computer's clipboard. You can retry the copy.", copy)
+            try {
+                await save(current)
+            } catch (error) {
+                if (typeof error === 'object' && error !== null && 'clipboardWriteBusy' in error && error.clipboardWriteBusy === true) {
+                    return
+                }
+                if (current()) {
+                    recovery.offer("Couldn't write to this computer's clipboard. You can retry the copy.", copy)
+                }
+                return
             }
-            return
+            if (recovery.receiving() && !hasCopy()) {
+                recovery.clear()
+                recovery.copied()
+            }
         }
-        if (recovery.receiving() && !hasCopy()) {
-            recovery.clear()
-            recovery.copied()
-        }
-    }
-    ui.onClipboardRemoteUpdateCallback(() => {
-        if (canCopy()) {
-            recovery.offer('A copy from the remote desktop is ready.', copy)
-        } else {
-            recovery.clear()
-        }
+        pending = copy
+        recovery.offer('A copy from the remote desktop is ready.', copy)
     })
-    return () => canCopy() ? copy : undefined
+    return () => canCopy() ? pending : undefined
 }
 
 /** A paste to all desktops in a tab (see RemoteDesktopService.pasteToAll), split by where this computer's clipboard goes. */
