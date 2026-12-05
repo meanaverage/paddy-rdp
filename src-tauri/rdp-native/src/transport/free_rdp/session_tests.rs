@@ -285,7 +285,7 @@ async fn opaque_origin_does_not_replace_the_registered_attempt() {
     );
     assert_eq!(
         candidate.err(),
-        Some(Error::OpaqueOrigin),
+        Some(FreeRdpViewRefusal::OpaqueOrigin),
         "opaque isolated origin"
     );
     assert_eq!(finish(active).await, Ok(()));
@@ -306,7 +306,7 @@ async fn retired_page_receipt_cannot_register_over_a_reused_label() {
     );
     assert_eq!(
         candidate.err(),
-        Some(Error::PageRetired),
+        Some(FreeRdpViewRefusal::PageRetired),
         "stale workspace receipt"
     );
     assert_eq!(finish(current).await, Ok(()));
@@ -578,5 +578,26 @@ async fn terminal_paths_release_the_registration() {
     assert!(
         proxies.table.lock().unwrap().free_rdp.0.is_empty(),
         "dropped future released the slot"
+    );
+}
+
+#[test]
+fn dropping_the_view_lease_releases_its_slot_with_a_callback_still_queued() {
+    let proxies = Proxies::default();
+    let mut lease = proxies
+        .capture_free_rdp_page("main")
+        .register(PANE, &ORIGIN.parse().unwrap())
+        .unwrap();
+    let callback = lease.bind_child(FreeRdpNativeChild::mint()).unwrap();
+
+    drop(lease);
+    assert_eq!(
+        *callback.generation.borrow(),
+        Some(Revocation::Stopped),
+        "the callback observes disposal of its own attempt"
+    );
+    assert!(
+        proxies.table.lock().unwrap().free_rdp.0.is_empty(),
+        "dropping the lease releases its slot"
     );
 }

@@ -1,5 +1,4 @@
-//! One native attempt for an authorized pane. The isolated-view bridge must supply the proof of
-//! peer identity. Until that bridge exists there is no production issuer for `VerifiedPeer`.
+//! Native attempt ownership for an isolated pane and its separate transport.
 
 use std::collections::{hash_map::Entry, HashMap};
 use std::future::Future;
@@ -21,11 +20,144 @@ enum Revocation {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
-    PageRetired,
-    OpaqueOrigin,
     WrongPeer,
     Revoked(Revocation),
     Transport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeRdpViewRefusal {
+    PageRetired,
+    OpaqueOrigin,
+    Stopped,
+    Replaced,
+    AlreadyBound,
+    StaleAttempt,
+    WrongChild,
+    WrongOrigin,
+    AlreadyReady,
+}
+
+/// A workspace page captured by the trusted Rust host before it schedules child creation.
+pub struct FreeRdpPageReceipt<'a> {
+    proxies: &'a Proxies,
+    owner: String,
+    generation: u64,
+}
+
+impl Proxies {
+    /// Capture the issuing workspace at trusted receipt.
+    pub fn capture_free_rdp_page(&self, owner: &str) -> FreeRdpPageReceipt<'_> {
+        FreeRdpPageReceipt {
+            proxies: self,
+            owner: owner.into(),
+            generation: self.generation(owner),
+        }
+    }
+}
+
+impl FreeRdpPageReceipt<'_> {
+    /// Reserve this pane before asynchronous creation of its isolated child.
+    pub fn register(
+        self,
+        pane: Uuid,
+        isolated_url: &tauri::Url,
+    ) -> Result<FreeRdpViewLease, FreeRdpViewRefusal> {
+        let (registration, origin) = Registration::begin(
+            self.proxies,
+            self.owner,
+            self.generation,
+            pane,
+            isolated_url,
+        )?;
+        Ok(FreeRdpViewLease {
+            registration,
+            origin,
+            attachment: Attachment::Unbound,
+        })
+    }
+}
+
+/// Identity minted by the trusted host for an observed live native child instance.
+#[derive(Clone)]
+pub struct FreeRdpNativeChild(Arc<()>);
+
+impl FreeRdpNativeChild {
+    /// Mint once per native child. Re-observation must recover the token from the native
+    /// instance, using its platform identity and lifetime.
+    pub fn mint() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+/// The binding captured with the child's callback for this particular attempt.
+pub struct FreeRdpChildBinding {
+    generation: Generation,
+    child: FreeRdpNativeChild,
+}
+
+enum Attachment {
+    Unbound,
+    Bound,
+    Ready,
+}
+
+/// Owns the pane registration. Dropping the lease stops that exact attempt.
+pub struct FreeRdpViewLease {
+    registration: Registration,
+    origin: String,
+    attachment: Attachment,
+}
+
+impl FreeRdpViewLease {
+    /// Bind the child returned by native creation to the reserved attempt.
+    pub fn bind_child(
+        &mut self,
+        child: FreeRdpNativeChild,
+    ) -> Result<FreeRdpChildBinding, FreeRdpViewRefusal> {
+        self.registration.while_live(|generation| {
+            if !matches!(self.attachment, Attachment::Unbound) {
+                return Err(FreeRdpViewRefusal::AlreadyBound);
+            }
+            self.attachment = Attachment::Bound;
+            Ok(FreeRdpChildBinding {
+                generation: generation.clone(),
+                child,
+            })
+        })
+    }
+
+    /// Record child readiness using the original binding and the host's live native observation.
+    /// Readiness applies to the view only. Transport admission has its own peer verification.
+    pub fn ready(
+        &mut self,
+        binding: &FreeRdpChildBinding,
+        sender: &FreeRdpNativeChild,
+        observed_url: &tauri::Url,
+    ) -> Result<(), FreeRdpViewRefusal> {
+        let origin = observed_url.origin().ascii_serialization();
+        self.registration.while_live(|generation| {
+            if !generation.same_channel(&binding.generation) {
+                return Err(FreeRdpViewRefusal::StaleAttempt);
+            }
+            if !Arc::ptr_eq(&binding.child.0, &sender.0) {
+                return Err(FreeRdpViewRefusal::WrongChild);
+            }
+            if origin != self.origin {
+                return Err(FreeRdpViewRefusal::WrongOrigin);
+            }
+            if matches!(self.attachment, Attachment::Ready) {
+                return Err(FreeRdpViewRefusal::AlreadyReady);
+            }
+            self.attachment = Attachment::Ready;
+            Ok(())
+        })
+    }
+
+    /// Stop the registered attempt. The host disposes its child and asset listener.
+    pub fn stop(&self) {
+        self.registration.0.stop();
+    }
 }
 
 /// The immutable authorization from the trusted workspace. Gateway address, account, and
@@ -104,6 +236,53 @@ struct Attempt {
 
 struct Registration(Stop);
 
+impl Registration {
+    fn begin(
+        proxies: &Proxies,
+        owner: String,
+        page_generation: u64,
+        pane: Uuid,
+        isolated_url: &tauri::Url,
+    ) -> Result<(Self, String), FreeRdpViewRefusal> {
+        let origin = isolated_url.origin();
+        if !origin.is_tuple() {
+            return Err(FreeRdpViewRefusal::OpaqueOrigin);
+        }
+        let pane = Pane { owner, id: pane };
+        let mut table = proxies.table.lock().unwrap();
+        table
+            .ensure_generation(&pane.owner, page_generation)
+            .map_err(|_| FreeRdpViewRefusal::PageRetired)?;
+        let (sender, generation) = watch::channel(None);
+        if let Some(replaced) = table.free_rdp.0.insert(pane.clone(), sender) {
+            replaced.send_replace(Some(Revocation::Replaced));
+        }
+        let registration = Self(Stop {
+            table: Arc::downgrade(&proxies.table),
+            pane,
+            generation,
+        });
+        Ok((registration, origin.ascii_serialization()))
+    }
+
+    fn while_live<T>(
+        &self,
+        apply: impl FnOnce(&Generation) -> Result<T, FreeRdpViewRefusal>,
+    ) -> Result<T, FreeRdpViewRefusal> {
+        let generation = &self.0.generation;
+        // Keep the read guard through the transition, so a concurrent revocation cannot
+        // publish between the liveness check and the attachment update.
+        let revoked = generation.borrow();
+        match *revoked {
+            Some(Revocation::Stopped) => Err(FreeRdpViewRefusal::Stopped),
+            Some(Revocation::Replaced) => Err(FreeRdpViewRefusal::Replaced),
+            Some(Revocation::PageRetired) => Err(FreeRdpViewRefusal::PageRetired),
+            None if generation.is_closed() => Err(FreeRdpViewRefusal::PageRetired),
+            None => apply(generation),
+        }
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         self.0.stop();
@@ -118,30 +297,12 @@ impl Attempt {
         pane: Uuid,
         authorized: AuthorizedRoute,
         isolated_url: &tauri::Url,
-    ) -> Result<Self, Error> {
-        let origin = isolated_url.origin();
-        if !origin.is_tuple() {
-            return Err(Error::OpaqueOrigin);
-        }
-        let pane = Pane {
-            owner: page.owner,
-            id: pane,
-        };
-        let mut table = proxies.table.lock().unwrap();
-        table
-            .ensure_generation(&pane.owner, page.generation)
-            .map_err(|_| Error::PageRetired)?;
-        let (sender, generation) = watch::channel(None);
-        if let Some(replaced) = table.free_rdp.0.insert(pane.clone(), sender) {
-            replaced.send_replace(Some(Revocation::Replaced));
-        }
+    ) -> Result<Self, FreeRdpViewRefusal> {
+        let (registration, origin) =
+            Registration::begin(proxies, page.owner, page.generation, pane, isolated_url)?;
         Ok(Self {
-            registration: Registration(Stop {
-                table: Arc::downgrade(&proxies.table),
-                pane,
-                generation,
-            }),
-            origin: origin.ascii_serialization(),
+            registration,
+            origin,
             route: Route {
                 authorized,
                 ssh: page.ssh,
