@@ -25,6 +25,7 @@ jobs:
           node-version: '24'
       - run: node --test freerdp-wasm/fixture/session.test.mjs
       - run: node scripts/check-rdp-assets.mjs
+      - run: node --test scripts/check-rdp-assets.test.mjs
       - run: node --test scripts/ironrdp.test.mjs
       - name: Check native clipboard opt-in on the component connection path
         if: runner.os == 'Linux'

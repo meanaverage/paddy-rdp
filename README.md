@@ -8,7 +8,7 @@ The private FreeRDP attempt owner captures a pane's route, certificate name, SSH
 
 ## Contents
 
-- `rdp-plugin/`: frontend, IronRDP assets, licenses and asset checksums.
+- `rdp-plugin/`: frontend, IronRDP assets, packaged FreeRDP worker assets and licenses.
 - `src-tauri/rdp-native/`: native proxy, gateway and shared-drive commands.
 - `src-tauri/rdp-*-core/`: portable audio, desktop, identity, transfer, command and file policy.
 - `sdk-provenance.json`: the exact shared Rust ABI, JavaScript loader and host interface snapshots used for independent checks. These snapshots preserve Paddy's bounded ABI, UTF-16 and tagged-value contracts. The host's canonical loader is used when bundling Paddy.
@@ -16,10 +16,10 @@ The private FreeRDP attempt owner captures a pane's route, certificate name, SSH
 
 ## Checks
 
-Use the pinned Rust toolchain and Node 24 or newer. Run `node scripts/check-rdp-assets.mjs`, `cargo test --locked --manifest-path src-tauri/rdp-native/Cargo.toml`, and `cargo test --locked --manifest-path src-tauri/rdp-identity-core/Cargo.toml` (likewise the other five cores). Build page modules with `node scripts/rust-page.mjs .build/page-cores`. The CI workflows run native platform checks, WebAssembly parity and bounded sanitizer/fuzz campaigns on standard GitHub-hosted runners.
+Use the pinned Rust toolchain and Node 24 or newer. Run `node scripts/check-rdp-assets.mjs`, `node --test scripts/check-rdp-assets.test.mjs`, `cargo test --locked --manifest-path src-tauri/rdp-native/Cargo.toml`, and `cargo test --locked --manifest-path src-tauri/rdp-identity-core/Cargo.toml` (likewise the other five cores). Build page modules with `node scripts/rust-page.mjs .build/page-cores`. The CI workflows run native platform checks, WebAssembly parity and bounded sanitizer/fuzz campaigns on standard GitHub-hosted runners.
 
 Paddy integration and packaged WebKit checks live in the host repository. They cover window ownership, SSH adapters, module registration, RDP input routing and RDP-omitted builds. A standalone frontend package is not advertised until the host API and installer are versioned independently.
 
 ## Licensing
 
-MIT for the component and exported SDK sources. Retain the IronRDP and other third-party notices under `rdp-plugin/vendor` and the component's license files. Asset updates must pass `scripts/check-rdp-assets.mjs`.
+MIT for the component and exported SDK sources. Retain the third-party notices under `rdp-plugin/vendor` and the component's license files. Asset updates must pass `scripts/check-rdp-assets.mjs`. See the [FreeRDP packaging and provenance notes](freerdp-wasm/README.md#packaged-assets).
