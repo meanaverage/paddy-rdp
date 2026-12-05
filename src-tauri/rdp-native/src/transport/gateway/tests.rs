@@ -4,7 +4,8 @@
 use super::*;
 use std::sync::Mutex as StdMutex;
 use rustls::pki_types::PrivateKeyDer;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{duplex, DuplexStream};
+use tokio::task::JoinHandle;
 
 const USER: &str = "tester";
 const DOMAIN: &str = "LAB";
@@ -95,7 +96,7 @@ async fn read_request(tls: &mut (impl AsyncRead + Unpin)) -> Option<(String, Vec
     }
 }
 
-async fn gateway(script: Script) -> (u16, Vec<u8>, Arc<StdMutex<Seen>>) {
+fn gateway_certificate() -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["gateway.test".into()]).unwrap().self_signed(&key).unwrap();
     let der = cert.der().to_vec();
@@ -105,82 +106,131 @@ async fn gateway(script: Script) -> (u16, Vec<u8>, Arc<StdMutex<Seen>>) {
         .with_single_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(key.serialize_der().into()))
         .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    (acceptor, der)
+}
+
+fn gateway(script: Script) -> (DuplexStream, Vec<u8>, Arc<StdMutex<Seen>>) {
+    let (acceptor, der) = gateway_certificate();
+    let (client, socket) = duplex(256 * 1024);
     let seen = Arc::new(StdMutex::new(Seen { requests: 0, channel: None, client_name: None }));
-    let (certificate, record) = (der.clone(), seen.clone());
-    tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else { break };
-            let (acceptor, certificate, record, script) = (acceptor.clone(), certificate.clone(), record.clone(), script.clone());
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(socket).await else { return };
-                let b64 = base64::engine::general_purpose::STANDARD;
-                let Some((method, _)) = read_request(&mut tls).await else { return };
-                assert_eq!(method, "RDG_OUT_DATA");
-                record.lock().unwrap().requests += 1;
-                let body = "<html>sign in</html>";
-                let first = format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nWWW-Authenticate: NTLM {}\r\nContent-Length: {}\r\n\r\n{body}", b64.encode(challenge_message()), body.len());
-                tls.write_all(first.as_bytes()).await.unwrap();
-                let Some((_, headers)) = read_request(&mut tls).await else { return };
-                record.lock().unwrap().requests += 1;
-                let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_default();
-                let authenticate = b64.decode(header("authorization").trim_start_matches("NTLM ")).unwrap();
-                if !signed_in(&authenticate, &certificate) {
-                    tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    tokio::spawn(serve_gateway(socket, acceptor, der.clone(), seen.clone(), script, None));
+    (client, der, seen)
+}
+
+pub(in crate::transport) fn tunnel(
+    socket: DuplexStream,
+    desktop: DuplexStream,
+) -> (Account, Vec<u8>, JoinHandle<(String, u16)>) {
+    let (acceptor, der) = gateway_certificate();
+    let record = Arc::new(StdMutex::new(Seen { requests: 0, channel: None, client_name: None }));
+    let account = Account { username: format!("{DOMAIN}\\{USER}"), domain: None, password: PASSWORD.into() };
+    let certificate = der.clone();
+    let task = tokio::spawn(async move {
+        serve_gateway(socket, acceptor, certificate, record.clone(), Script::default(), Some(desktop)).await;
+        let mut seen = record.lock().unwrap();
+        assert_eq!(seen.requests, 2, "HTTPS gateway must have completed fixture sign-in");
+        assert_eq!(seen.client_name.as_deref(), Some("fixture"));
+        seen.channel.take().expect("desktop tunnel must have opened a channel")
+    });
+    (account, der, task)
+}
+
+async fn serve_gateway(
+    socket: DuplexStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    certificate: Vec<u8>,
+    record: Arc<StdMutex<Seen>>,
+    script: Script,
+    mut desktop: Option<DuplexStream>,
+) {
+    let Ok(mut tls) = acceptor.accept(socket).await else { return };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let Some((method, _)) = read_request(&mut tls).await else { return };
+    assert_eq!(method, "RDG_OUT_DATA");
+    record.lock().unwrap().requests += 1;
+    let body = "<html>sign in</html>";
+    let first = format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nWWW-Authenticate: NTLM {}\r\nContent-Length: {}\r\n\r\n{body}", b64.encode(challenge_message()), body.len());
+    tls.write_all(first.as_bytes()).await.unwrap();
+    let Some((_, headers)) = read_request(&mut tls).await else { return };
+    record.lock().unwrap().requests += 1;
+    let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_default();
+    let authenticate = b64.decode(header("authorization").trim_start_matches("NTLM ")).unwrap();
+    if !signed_in(&authenticate, &certificate) {
+        tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        return;
+    }
+    let accept = b64.encode(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", header("sec-websocket-key")).as_bytes()));
+    tls.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
+    let mut packets = PacketReader::default();
+    let mut echoed = 0;
+    let mut desktop_bytes = [0; 8192];
+    loop {
+        let message = tokio::select! {
+            message = ws.next() => message,
+            read = async {
+                match &mut desktop {
+                    Some(stream) => stream.read(&mut desktop_bytes).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let length = read.unwrap();
+                if length == 0 {
                     return;
                 }
-                let accept = b64.encode(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", header("sec-websocket-key")).as_bytes()));
-                tls.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
-                let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
-                let mut packets = PacketReader::default();
-                let mut echoed = 0;
-                while let Some(Ok(message)) = ws.next().await {
-                    let Message::Binary(data) = message else { continue };
-                    for (kind, body) in packets.feed(&data).unwrap() {
-                        let answer = match kind {
-                            PKT_HANDSHAKE_REQUEST => packet(PKT_HANDSHAKE_RESPONSE, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
-                            PKT_TUNNEL_CREATE => packet(PKT_TUNNEL_RESPONSE, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                            PKT_TUNNEL_AUTH => {
-                                let length = u16::from_le_bytes([body[2], body[3]]) as usize;
-                                record.lock().unwrap().client_name = Some(utf16_text(&body[4..4 + length]).trim_end_matches('\0').to_owned());
-                                packet(PKT_TUNNEL_AUTH_RESPONSE, &[&script.authorization.to_le_bytes()[..], &[0; 8]].concat())
-                            }
-                            PKT_CHANNEL_CREATE => {
-                                let port = u16::from_le_bytes([body[2], body[3]]);
-                                let length = u16::from_le_bytes([body[6], body[7]]) as usize;
-                                record.lock().unwrap().channel = Some((utf16_text(&body[8..8 + length]).trim_end_matches('\0').to_owned(), port));
-                                packet(PKT_CHANNEL_RESPONSE, &[&script.channel.to_le_bytes()[..], &[0; 8]].concat())
-                            }
-                            PKT_DATA => {
-                                // An echo, upper-cased, with a keepalive and a message from the administrator in between.
-                                let payload: Vec<u8> = body[2..].iter().map(u8::to_ascii_uppercase).collect();
-                                let _ = ws.send(Message::Binary(packet(PKT_KEEPALIVE, &[]).into())).await;
-                                let mut both = data_packet(&payload);
-                                both.extend(packet(PKT_SERVICE_MESSAGE, &[&[0u8, 0][..], &"hi".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()].concat()));
-                                echoed += 1;
-                                if script.close_after == Some(echoed) {
-                                    both.extend(packet(PKT_CLOSE_CHANNEL, &[0; 4]));
-                                }
-                                both
-                            }
-                            PKT_CLOSE_CHANNEL => {
-                                let _ = ws.send(Message::Binary(packet(PKT_CLOSE_CHANNEL_RESPONSE, &[0; 8]).into())).await;
-                                let _ = ws.close(None).await;
-                                return;
-                            }
-                            _ => continue,
-                        };
-                        // Split across two frames: packets are a stream of their own.
-                        let (a, b) = answer.split_at(answer.len() / 2);
-                        let _ = ws.send(Message::Binary(a.to_vec().into())).await;
-                        let _ = ws.send(Message::Binary(b.to_vec().into())).await;
-                    }
+                ws.send(Message::Binary(data_packet(&desktop_bytes[..length]).into())).await.unwrap();
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else { break };
+        let Message::Binary(data) = message else { continue };
+        for (kind, body) in packets.feed(&data).unwrap() {
+            let answer = match kind {
+                PKT_HANDSHAKE_REQUEST => packet(PKT_HANDSHAKE_RESPONSE, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+                PKT_TUNNEL_CREATE => packet(PKT_TUNNEL_RESPONSE, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                PKT_TUNNEL_AUTH => {
+                    let length = u16::from_le_bytes([body[2], body[3]]) as usize;
+                    record.lock().unwrap().client_name = Some(utf16_text(&body[4..4 + length]).trim_end_matches('\0').to_owned());
+                    packet(PKT_TUNNEL_AUTH_RESPONSE, &[&script.authorization.to_le_bytes()[..], &[0; 8]].concat())
                 }
-            });
+                PKT_CHANNEL_CREATE => {
+                    let port = u16::from_le_bytes([body[2], body[3]]);
+                    let length = u16::from_le_bytes([body[6], body[7]]) as usize;
+                    record.lock().unwrap().channel = Some((utf16_text(&body[8..8 + length]).trim_end_matches('\0').to_owned(), port));
+                    packet(PKT_CHANNEL_RESPONSE, &[&script.channel.to_le_bytes()[..], &[0; 8]].concat())
+                }
+                PKT_DATA => {
+                    if let Some(stream) = &mut desktop {
+                        assert!(record.lock().unwrap().channel.is_some());
+                        let length = u16::from_le_bytes(body[..2].try_into().unwrap()) as usize;
+                        assert_eq!(body.len(), 2 + length);
+                        stream.write_all(&body[2..]).await.unwrap();
+                        continue;
+                    }
+                    // An echo, upper-cased, with a keepalive and a message from the administrator in between.
+                    let payload: Vec<u8> = body[2..].iter().map(u8::to_ascii_uppercase).collect();
+                    let _ = ws.send(Message::Binary(packet(PKT_KEEPALIVE, &[]).into())).await;
+                    let mut both = data_packet(&payload);
+                    both.extend(packet(PKT_SERVICE_MESSAGE, &[&[0u8, 0][..], &"hi".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()].concat()));
+                    echoed += 1;
+                    if script.close_after == Some(echoed) {
+                        both.extend(packet(PKT_CLOSE_CHANNEL, &[0; 4]));
+                    }
+                    both
+                }
+                PKT_CLOSE_CHANNEL => {
+                    let _ = ws.send(Message::Binary(packet(PKT_CLOSE_CHANNEL_RESPONSE, &[0; 8]).into())).await;
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                _ => continue,
+            };
+            // Split across two frames: packets are a stream of their own.
+            let (a, b) = answer.split_at(answer.len() / 2);
+            let _ = ws.send(Message::Binary(a.to_vec().into())).await;
+            let _ = ws.send(Message::Binary(b.to_vec().into())).await;
         }
-    });
-    (port, der, seen)
+    }
 }
 
 #[derive(Default)]
@@ -199,19 +249,18 @@ impl Hooks for TestHooks {
     }
 }
 
-async fn through(port: u16, password: &str, hooks: &TestHooks) -> Result<Box<dyn Duplex>, Error> {
-    let raw: Box<dyn Duplex> = Box::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
-    let gateway = Address { host: "localhost".into(), port };
+async fn through(raw: DuplexStream, password: &str, hooks: &TestHooks) -> Result<Box<dyn Duplex>, Error> {
+    let gateway = Address { host: "localhost".into(), port: 443 };
     let account = Account { username: format!("{DOMAIN}\\{USER}"), domain: None, password: password.into() };
     let target = Address { host: "desktop.lab".into(), port: 3389 };
-    connect(raw, &gateway, &account, &target, "here", hooks).await
+    connect(Box::new(raw), &gateway, &account, &target, "here", hooks).await
 }
 
 #[tokio::test]
 async fn signs_in_bound_to_the_certificate_and_tunnels_both_ways() {
-    let (port, der, seen) = gateway(Script::default()).await;
+    let (raw, der, seen) = gateway(Script::default());
     let hooks = TestHooks::default();
-    let mut stream = through(port, PASSWORD, &hooks).await.unwrap();
+    let mut stream = through(raw, PASSWORD, &hooks).await.unwrap();
     let checked = hooks.checked.lock().unwrap().clone();
     assert_eq!(checked, [(fingerprint_of(&der), false)]); // self-signed: not valid for its name, so remembered
     assert_eq!(seen.lock().unwrap().channel, Some(("desktop.lab".into(), 3389)));
@@ -229,8 +278,8 @@ async fn signs_in_bound_to_the_certificate_and_tunnels_both_ways() {
 
 #[tokio::test]
 async fn a_wrong_password_is_the_gateways_refusal() {
-    let (port, _, _) = gateway(Script::default()).await;
-    match through(port, "wrong", &TestHooks::default()).await {
+    let (raw, _, _) = gateway(Script::default());
+    match through(raw, "wrong", &TestHooks::default()).await {
         Err(Error::Refused(message)) => assert_eq!(message, "The gateway refused the sign-in."),
         other => panic!("{:?}", other.err()),
     }
@@ -238,9 +287,9 @@ async fn a_wrong_password_is_the_gateways_refusal() {
 
 #[tokio::test]
 async fn a_refused_certificate_stops_before_the_sign_in() {
-    let (port, _, seen) = gateway(Script::default()).await;
+    let (raw, _, seen) = gateway(Script::default());
     let hooks = TestHooks { refuse: Some("the gateway's certificate changed".into()), ..Default::default() };
-    match through(port, PASSWORD, &hooks).await {
+    match through(raw, PASSWORD, &hooks).await {
         Err(Error::Failed(message)) => assert_eq!(message, "the gateway's certificate changed"),
         other => panic!("{:?}", other.err()),
     }
@@ -250,13 +299,13 @@ async fn a_refused_certificate_stops_before_the_sign_in() {
 
 #[tokio::test]
 async fn policy_refusals_say_which() {
-    let (port, _, _) = gateway(Script { authorization: 0x8007_59db, ..Default::default() }).await;
-    match through(port, PASSWORD, &TestHooks::default()).await {
+    let (raw, _, _) = gateway(Script { authorization: 0x8007_59db, ..Default::default() });
+    match through(raw, PASSWORD, &TestHooks::default()).await {
         Err(Error::Refused(message)) => assert_eq!(message, "The gateway doesn't let this account connect (its connection authorization policy)."),
         other => panic!("{:?}", other.err()),
     }
-    let (port, _, _) = gateway(Script { channel: 0x8007_59dd, ..Default::default() }).await;
-    match through(port, PASSWORD, &TestHooks::default()).await {
+    let (raw, _, _) = gateway(Script { channel: 0x8007_59dd, ..Default::default() });
+    match through(raw, PASSWORD, &TestHooks::default()).await {
         Err(Error::Failed(message)) => assert_eq!(message, "the gateway couldn't reach desktop.lab:3389"),
         other => panic!("{:?}", other.err()),
     }
@@ -264,8 +313,8 @@ async fn policy_refusals_say_which() {
 
 #[tokio::test]
 async fn the_gateway_closing_the_channel_ends_the_stream() {
-    let (port, _, _) = gateway(Script { close_after: Some(1), ..Default::default() }).await;
-    let mut stream = through(port, PASSWORD, &TestHooks::default()).await.unwrap();
+    let (raw, _, _) = gateway(Script { close_after: Some(1), ..Default::default() });
+    let mut stream = through(raw, PASSWORD, &TestHooks::default()).await.unwrap();
     stream.write_all(b"bye").await.unwrap();
     let mut back = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut back)).await.unwrap().unwrap();

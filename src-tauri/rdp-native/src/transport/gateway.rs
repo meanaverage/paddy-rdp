@@ -598,4 +598,4 @@ async fn pump(ws: GatewaySocket, mut packets: PacketReader, pipe: tokio::io::Dup
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
