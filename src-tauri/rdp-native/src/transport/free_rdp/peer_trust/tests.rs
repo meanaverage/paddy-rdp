@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::future::{ready, Future};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::thread;
 
-use rustls::pki_types::{PrivateKeyDer, ServerName};
-use rustls::{RootCertStore, ServerConfig};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
 use tokio::io::{duplex, AsyncReadExt, DuplexStream};
 use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
@@ -21,6 +24,8 @@ const ORIGIN: &str = "https://engine.test";
 const HYBRID: [u8; 19] = [3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0];
 const HYBRID_EX: [u8; 19] = [3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 8, 0, 0, 0];
 const AUTH: &[u8] = b"fixture CredSSP bytes";
+const STAPLE: &[u8] = b"synthetic OCSP bytes";
+static FIXTURE_VERIFICATION_SLOTS: Semaphore = Semaphore::const_new(32);
 
 struct Ssh(Arc<FixturePage>);
 
@@ -66,9 +71,12 @@ impl gateway::Hooks for NoGateway {
     }
 }
 
-struct RefuseGateway(Mutex<Option<oneshot::Sender<(String, bool)>>>);
+struct GatewayConsent {
+    seen: Mutex<Option<oneshot::Sender<(String, bool)>>>,
+    approve: bool,
+}
 
-impl gateway::Hooks for RefuseGateway {
+impl gateway::Hooks for GatewayConsent {
     fn log(&self, _: String) {}
 
     fn check_certificate(
@@ -76,14 +84,18 @@ impl gateway::Hooks for RefuseGateway {
         fingerprint: String,
         valid: bool,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        self.0
+        self.seen
             .lock()
             .unwrap()
             .take()
             .unwrap()
             .send((fingerprint, valid))
             .unwrap();
-        Box::pin(ready(Err("gateway certificate refused".into())))
+        Box::pin(ready(if self.approve {
+            Ok(())
+        } else {
+            Err("gateway certificate refused".into())
+        }))
     }
 }
 
@@ -95,6 +107,52 @@ struct Fixture {
     expected_fingerprint: String,
 }
 
+#[derive(Debug)]
+struct FixtureCa {
+    verifier: Arc<WebPkiServerVerifier>,
+    expected_staple: Vec<u8>,
+}
+
+impl ServerCertVerifier for FixtureCa {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        staple: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        assert_eq!(
+            staple, self.expected_staple,
+            "desktop verifier must receive the TLS staple"
+        );
+        self.verifier
+            .verify_server_cert(leaf, intermediates, name, staple, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        panic!("fixture CA must run after TLS signature verification");
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        panic!("fixture CA must run after TLS signature verification");
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        panic!("TLS schemes belong to the real handshake");
+    }
+}
+
 fn fixture() -> (DuplexStream, Fixture) {
     fixture_peer(&fixture_issuer())
 }
@@ -102,39 +160,70 @@ fn fixture() -> (DuplexStream, Fixture) {
 fn fixture_issuer() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
     let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Fixture root");
     let ca_key = rcgen::KeyPair::generate().unwrap();
     rcgen::CertifiedIssuer::self_signed(ca, ca_key).unwrap()
 }
 
 fn fixture_peer(issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> (DuplexStream, Fixture) {
+    fixture_peer_with(issuer, &[&rustls::version::TLS13], &[], false)
+}
+
+fn fixture_peer_with(
+    issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>,
+    versions: &[&'static SupportedProtocolVersion],
+    staple: &[u8],
+    wrong_signing_key: bool,
+) -> (DuplexStream, Fixture) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = rcgen::KeyPair::generate().unwrap();
     let expected_key = key.public_key_raw().to_vec();
-    let leaf = rcgen::CertificateParams::new(vec![NAME.into()])
-        .unwrap()
-        .signed_by(&key, issuer)
-        .unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Fixture intermediate");
+    let intermediate =
+        rcgen::CertifiedIssuer::signed_by(ca, rcgen::KeyPair::generate().unwrap(), issuer).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec![NAME.into()]).unwrap();
+    let now = rcgen::date_time_ymd(1970, 1, 1) + std::time::UNIX_EPOCH.elapsed().unwrap();
+    leaf.not_before = now - Duration::from_secs(3600);
+    leaf.not_after = now + Duration::from_secs(86400);
+    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf = leaf.signed_by(&key, &intermediate).unwrap();
     // Derive the expected fingerprint from the server's generated DER, independently of the request.
     let hash = ring::digest::digest(&ring::digest::SHA256, leaf.der().as_ref());
     let expected_fingerprint = format!("{:02X?}", hash.as_ref())
         .trim_matches(['[', ']'])
         .replace(", ", ":");
+    let signing_key = if wrong_signing_key {
+        rcgen::KeyPair::generate().unwrap()
+    } else {
+        key
+    };
+    let signing_key = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()))
+        .unwrap();
+    let mut cert = CertifiedKey::new(
+        vec![leaf.der().clone(), intermediate.der().clone()],
+        signing_key,
+    );
+    cert.ocsp = (!staple.is_empty()).then(|| staple.to_vec());
     let server = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf.der().clone(), issuer.der().clone()],
-            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .unwrap();
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(cert)));
     let mut roots = RootCertStore::empty();
     roots.add(issuer.der().clone()).unwrap();
-    let client = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .unwrap();
+    let ca = FixtureCa {
+        verifier,
+        expected_staple: staple.to_vec(),
+    };
     let (raw, remote) = duplex(8192);
     (
         raw,
@@ -142,7 +231,8 @@ fn fixture_peer(issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> (DuplexS
             remote,
             acceptor: TlsAcceptor::from(Arc::new(server)),
             client: DesktopTls {
-                connector: TlsConnector::from(Arc::new(client)),
+                verify: Box::new(move |evidence| evidence.verify_with(&ca)),
+                verification_slots: &FIXTURE_VERIFICATION_SLOTS,
                 handshake_timeout: HANDSHAKE_TIMEOUT,
             },
             expected_key,
@@ -167,6 +257,33 @@ fn direct_route(name: &'static str) -> AuthorizedRoute {
     }
 }
 
+fn gateway_route(
+    name: &'static str,
+    account: gateway::Account,
+    approve: bool,
+    seen: oneshot::Sender<(String, bool)>,
+) -> AuthorizedRoute {
+    let mut route = direct_route(NAME);
+    route.upstream = Upstream::Gateway {
+        via: Box::new(route.upstream),
+        gateway: gateway::Address {
+            host: name.into(),
+            port: 443,
+        },
+        account,
+        target: gateway::Address {
+            host: "desktop.test".into(),
+            port: 3389,
+        },
+        client_name: "fixture".into(),
+    };
+    route.gateway_owner = Arc::new(GatewayConsent {
+        seen: Mutex::new(Some(seen)),
+        approve,
+    });
+    route
+}
+
 fn admit_route(
     proxies: &Proxies,
     raw: VecDeque<DuplexStream>,
@@ -188,7 +305,7 @@ fn admit_route(
     (attempt, peer)
 }
 
-async fn negotiate(raw: &mut DuplexStream, confirm: &[u8]) -> bool {
+async fn negotiate(raw: &mut impl Duplex, confirm: &[u8]) -> bool {
     let mut request = [0; 19];
     if raw.read(&mut request[..1]).await.unwrap() == 0 {
         return false;
@@ -219,7 +336,12 @@ async fn serve(
         return Vec::new();
     }
     let mut stream = acceptor.accept(remote).await.unwrap();
-    stream.write_all(&[marker]).await.unwrap();
+    assert_eq!(
+        stream.get_ref().1.server_name(),
+        None,
+        "desktop TLS omits SNI"
+    );
+    let _ = stream.write_all(&[marker]).await;
     let mut received = Vec::new();
     match stream.read_to_end(&mut received).await {
         Ok(_) => {}
@@ -238,9 +360,12 @@ struct Running {
 
 impl Running {
     async fn decision(&mut self) -> CertificateDecision {
-        let request = soon(&mut self.decision)
-            .await
-            .expect("desktop policy must be requested");
+        let Ok(request) = soon(&mut self.decision).await else {
+            panic!(
+                "desktop policy must be requested, driver returned {:?}",
+                soon(&mut self.driver).await.unwrap(),
+            );
+        };
         assert_eq!(
             request.certificate,
             DesktopCertificate {
@@ -266,20 +391,37 @@ impl Running {
         request
     }
 
-    async fn finish(mut self, result: Result<(), Error>, evidence: &[u8]) {
-        let delivered = if result.is_ok() {
+    fn assert_no_policy_or_handoff(&mut self) {
+        assert_eq!(
+            self.decision.try_recv().map(|_| ()),
+            Err(TryRecvError::Closed)
+        );
+        assert_eq!(self.handoff.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    async fn finish(&mut self, result: Result<(), Error>, evidence: &[u8]) {
+        let delivered = if evidence == AUTH {
             Ok(())
         } else {
             Err(TryRecvError::Closed)
         };
-        assert_eq!(soon(self.driver).await.unwrap(), result, "driver outcome");
+        assert_eq!(
+            soon(&mut self.driver).await.unwrap(),
+            result,
+            "driver outcome"
+        );
+        assert_eq!(
+            self.decision.try_recv().map(|_| ()),
+            Err(TryRecvError::Closed),
+            "no outstanding desktop policy"
+        );
         assert_eq!(
             self.handoff.try_recv(),
             delivered,
             "one native CredSSP handoff"
         );
         assert_eq!(
-            soon(self.server).await.unwrap(),
+            soon(&mut self.server).await.unwrap(),
             evidence,
             "peer authentication bytes"
         );
@@ -292,6 +434,17 @@ fn start(
     peer: VerifiedPeer,
     confirm: [u8; 19],
     marker: u8,
+) -> Running {
+    start_with_result(fixture, attempt, peer, confirm, marker, Ok(()))
+}
+
+fn start_with_result(
+    fixture: Fixture,
+    attempt: Attempt,
+    peer: VerifiedPeer,
+    confirm: [u8; 19],
+    marker: u8,
+    drive_result: Result<(), Error>,
 ) -> Running {
     let Fixture {
         remote,
@@ -330,7 +483,7 @@ fn start(
                 "continuation must use the approved TLS stream"
             );
             accepted.stream.write_all(AUTH).await.unwrap();
-            Ok(())
+            drive_result
         },
     ));
     Running {
@@ -363,6 +516,17 @@ async fn accepted_peer_keeps_its_stream_key_and_negotiation() {
     );
     first_request.reply.send(Ok(())).unwrap();
     first.finish(Ok(()), AUTH).await;
+}
+
+#[tokio::test]
+async fn approved_continuation_returns_its_error_and_closes_the_stream() {
+    let proxies = Proxies::default();
+    let (raw, fixture) = fixture();
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut running =
+        start_with_result(fixture, attempt, peer, HYBRID, 0x31, Err(Error::Transport));
+    running.decision().await.reply.send(Ok(())).unwrap();
+    running.finish(Err(Error::Transport), AUTH).await;
 }
 
 #[tokio::test]
@@ -543,24 +707,18 @@ async fn tls_requires_captured_name_and_a_trusted_issuer() {
         let (
             raw,
             Fixture {
-                mut remote,
+                remote,
                 acceptor,
                 client,
                 ..
             },
         ) = fixture();
         let (attempt, proof) = admit(&proxies, raw, name);
-        let server = tokio::spawn(async move {
-            assert!(negotiate(&mut remote, &HYBRID).await);
-            assert!(
-                acceptor.accept(remote).await.is_err(),
-                "server TLS must fail verification"
-            );
-        });
+        let server = tokio::spawn(serve(remote, acceptor, HYBRID, 0x31));
         let client = if use_fixture_roots {
             client
         } else {
-            DesktopTls::platform().unwrap()
+            DesktopTls::platform()
         };
         let result = soon(attempt.run_tls(
             proof,
@@ -573,8 +731,341 @@ async fn tls_requires_captured_name_and_a_trusted_issuer() {
             matches!(result, Err(Error::Tls(ref message)) if message.contains(diagnostic)),
             "TLS should reject {diagnostic}: {result:?}"
         );
+        assert_eq!(soon(server).await.unwrap(), b"", "untrusted peer bytes");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn platform_checks_fixture_chain_for_the_captured_name() {
+    let issuer = fixture_issuer();
+    for name in [NAME, "inside.test"] {
+        let proxies = Proxies::default();
+        let (raw, mut fixture) = fixture_peer(&issuer);
+        let root = issuer.der().clone();
+        fixture.client = DesktopTls::with_platform_verifier(move || {
+            rustls_platform_verifier::Verifier::new_with_extra_roots(
+                [root],
+                rustls::crypto::ring::default_provider().into(),
+            )
+        });
+        let (attempt, peer) = admit(&proxies, raw, name);
+        let mut running = start(fixture, attempt, peer, HYBRID, 0x31);
+        if name == NAME {
+            running.decision().await.reply.send(Ok(())).unwrap();
+            running.finish(Ok(()), AUTH).await;
+        } else {
+            let result = soon(running.driver).await.unwrap();
+            assert!(
+                matches!(result, Err(Error::Tls(ref message)) if message.contains("certificate")),
+                "platform name mismatch must refuse: {result:?}"
+            );
+            assert_eq!(
+                running.decision.try_recv().map(|_| ()),
+                Err(TryRecvError::Closed)
+            );
+            assert_eq!(running.handoff.try_recv(), Err(TryRecvError::Closed));
+            assert_eq!(soon(running.server).await.unwrap(), b"");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tls12_and_tls13_keep_the_staple_and_verify_peer_signatures() {
+    let issuer = fixture_issuer();
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let proxies = Proxies::default();
+        let (raw, fixture) = fixture_peer_with(&issuer, &[version], STAPLE, false);
+        let (attempt, peer) = admit(&proxies, raw, NAME);
+        let mut running = start(fixture, attempt, peer, HYBRID, 0x31);
+        running.decision().await.reply.send(Ok(())).unwrap();
+        running.finish(Ok(()), AUTH).await;
+
+        let (
+            raw,
+            Fixture {
+                mut remote,
+                acceptor,
+                mut client,
+                ..
+            },
+        ) = fixture_peer_with(&issuer, &[version], STAPLE, true);
+        client.verify = Box::new(|_| panic!("invalid handshake reached the CA verifier"));
+        let (attempt, peer) = admit(&proxies, raw, NAME);
+        let server = tokio::spawn(async move {
+            assert!(negotiate(&mut remote, &HYBRID).await);
+            let _ = acceptor.accept(remote).await;
+        });
+        let result = soon(attempt.run_tls(
+            peer,
+            client,
+            |_| panic!("invalid handshake reached desktop policy"),
+            async |_| panic!("invalid handshake entered CredSSP"),
+        ))
+        .await;
+        assert!(
+            matches!(result, Err(Error::Tls(ref message)) if message.contains("BadSignature")),
+            "invalid handshake signature in {version:?}: {result:?}"
+        );
         soon(server).await.unwrap();
     }
+}
+
+struct HeldVerification {
+    entered: oneshot::Receiver<thread::ThreadId>,
+    release: mpsc::Sender<()>,
+    finished: oneshot::Receiver<()>,
+}
+
+impl HeldVerification {
+    fn install(client: &mut DesktopTls) -> Self {
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let (finished, returned) = oneshot::channel();
+        let verify = std::mem::replace(&mut client.verify, Box::new(|_| unreachable!()));
+        client.verify = Box::new(move |evidence| {
+            entered.send(thread::current().id()).unwrap();
+            let result = wait
+                .recv_timeout(Duration::from_secs(6))
+                .map_err(|error| rustls::Error::General(error.to_string()))
+                .and_then(|()| verify(evidence));
+            assert!(
+                result.is_ok(),
+                "held verifier should return a late CA success: {result:?}"
+            );
+            finished.send(()).unwrap();
+            result
+        });
+        Self {
+            entered: started,
+            release,
+            finished: returned,
+        }
+    }
+
+    async fn assert_blocked(&mut self, running: &mut Running) {
+        let verifier_thread = soon(&mut self.entered).await.unwrap();
+        assert_ne!(
+            verifier_thread,
+            thread::current().id(),
+            "CA work ran on the async executor"
+        );
+        assert_eq!(
+            running.decision.try_recv().map(|_| ()),
+            Err(TryRecvError::Empty),
+            "desktop policy must wait for strict CA verification"
+        );
+        assert_eq!(running.handoff.try_recv(), Err(TryRecvError::Empty));
+        assert!(
+            !running.server.is_finished(),
+            "TLS stream must wait for CA verification"
+        );
+    }
+
+    async fn release(self) {
+        self.release.send(()).unwrap();
+        soon(self.finished).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn strict_ca_finishes_before_desktop_policy() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    let mut held = HeldVerification::install(&mut fixture.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut running = start(fixture, attempt, peer, HYBRID, 0x31);
+    held.assert_blocked(&mut running).await;
+    held.release().await;
+    running.decision().await.reply.send(Ok(())).unwrap();
+    running.finish(Ok(()), AUTH).await;
+}
+
+#[test]
+fn policy_request_rechecks_liveness_at_the_handoff() {
+    let proxies = Proxies::default();
+    let (raw, _) = duplex(8192);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    attempt.stop_handle().stop();
+    let result = CertificateDecision::request(
+        &peer.generation,
+        DesktopCertificate {
+            fingerprint: "fixture fingerprint".into(),
+            valid: true,
+            reason: String::new(),
+            without_nla: false,
+        },
+        |_| panic!("retired CA result reached desktop policy"),
+    );
+    assert_eq!(result.err(), Some(Error::Revoked(Revocation::Stopped)));
+}
+
+#[tokio::test]
+async fn verifier_task_failure_closes_the_stream_before_policy() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    fixture.client.verify = Box::new(|_| panic!("fixture verifier failure"));
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let server = tokio::spawn(serve(fixture.remote, fixture.acceptor, HYBRID, 0x31));
+    let result = soon(attempt.run_tls(
+        peer,
+        fixture.client,
+        |_| panic!("worker failure reached desktop policy"),
+        async |_| panic!("worker failure entered CredSSP"),
+    ))
+    .await;
+    assert!(
+        matches!(result, Err(Error::Tls(ref message)) if message.contains("fixture verifier failure")),
+        "worker failure must refuse before policy: {result:?}"
+    );
+    assert_eq!(soon(server).await.unwrap(), b"");
+}
+
+#[tokio::test]
+async fn page_retirement_drops_the_tls_stream_while_ca_work_is_held() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    let mut held = HeldVerification::install(&mut fixture.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut running = start(fixture, attempt, peer, HYBRID, 0x31);
+    held.assert_blocked(&mut running).await;
+    proxies.reset("workspace");
+    running
+        .finish(Err(Error::Revoked(Revocation::PageRetired)), b"")
+        .await;
+    held.release().await;
+    running.assert_no_policy_or_handoff();
+}
+
+#[tokio::test]
+async fn replacement_closes_the_old_stream_and_late_ca_cannot_accept_the_successor() {
+    let proxies = Proxies::default();
+    let (raw, mut old) = fixture();
+    let mut held = HeldVerification::install(&mut old.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut old = start(old, attempt, peer, HYBRID, 0x31);
+    held.assert_blocked(&mut old).await;
+
+    let (raw, next) = fixture();
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut next = start(next, attempt, peer, HYBRID, 0x72);
+    let decision = next.decision().await;
+    old.finish(Err(Error::Revoked(Revocation::Replaced)), b"")
+        .await;
+    held.release().await;
+    old.assert_no_policy_or_handoff();
+    assert_eq!(next.handoff.try_recv(), Err(TryRecvError::Empty));
+    assert!(
+        !next.driver.is_finished(),
+        "late CA completion changed the successor's policy"
+    );
+    decision.reply.send(Ok(())).unwrap();
+    next.finish(Ok(()), AUTH).await;
+}
+
+#[tokio::test]
+async fn stopped_ca_work_keeps_its_slot_and_the_next_attempt_times_out_waiting() {
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    let proxies = Proxies::default();
+    let (raw, mut first) = fixture();
+    first.client.verification_slots = &SLOT;
+    let mut held = HeldVerification::install(&mut first.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let stop = attempt.stop_handle();
+    let mut first = start(first, attempt, peer, HYBRID, 0x31);
+    held.assert_blocked(&mut first).await;
+    stop.stop();
+    first
+        .finish(Err(Error::Revoked(Revocation::Stopped)), b"")
+        .await;
+    assert!(
+        SLOT.try_acquire().is_err(),
+        "cancellation freed an in-flight CA slot"
+    );
+
+    let (raw, mut next) = fixture();
+    next.client.verification_slots = &SLOT;
+    next.client.handshake_timeout = Duration::from_millis(300);
+    next.client.verify = Box::new(|_| panic!("saturated CA slot admitted another verification"));
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    start(next, attempt, peer, HYBRID, 0x72)
+        .finish(Err(Error::HandshakeTimedOut), b"")
+        .await;
+    held.release().await;
+    let _permit = soon(SLOT.acquire()).await.unwrap();
+    first.assert_no_policy_or_handoff();
+}
+
+#[tokio::test]
+async fn handshake_deadline_closes_the_tls_stream_while_ca_work_is_held() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    fixture.client.handshake_timeout = Duration::from_millis(300);
+    let mut held = HeldVerification::install(&mut fixture.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let mut running = start(fixture, attempt, peer, HYBRID, 0x31);
+    held.assert_blocked(&mut running).await;
+    running.finish(Err(Error::HandshakeTimedOut), b"").await;
+    held.release().await;
+    running.assert_no_policy_or_handoff();
+}
+
+#[tokio::test]
+async fn expired_handshake_deadline_wins_over_a_ready_ca_result() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    let deadline = Duration::from_millis(300);
+    fixture.client.handshake_timeout = deadline;
+    let mut held = HeldVerification::install(&mut fixture.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let server = tokio::spawn(serve(fixture.remote, fixture.acceptor, HYBRID, 0x31));
+    let mut driver = std::pin::pin!(attempt.run_tls(
+        peer,
+        fixture.client,
+        |_| panic!("late CA success reached desktop policy"),
+        async |_| panic!("late CA success entered CredSSP"),
+    ));
+    let _ = soon(async {
+        tokio::select! {
+            started = &mut held.entered => started.unwrap(),
+            result = &mut driver => panic!("driver settled before verification began: {result:?}"),
+        }
+    })
+    .await;
+    held.release().await;
+    // Leave the attempt unpolled until both the verification and timer have completed.
+    tokio::time::sleep(deadline + Duration::from_millis(20)).await;
+    assert_eq!(soon(driver).await, Err(Error::HandshakeTimedOut));
+    assert_eq!(soon(server).await.unwrap(), b"");
+}
+
+#[tokio::test]
+async fn time_spent_before_tls_counts_toward_the_verifier_deadline() {
+    let proxies = Proxies::default();
+    let (raw, mut fixture) = fixture();
+    fixture.client.handshake_timeout = Duration::from_secs(1);
+    let mut held = HeldVerification::install(&mut fixture.client);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let started = tokio::time::Instant::now();
+    let server = tokio::spawn(async move {
+        tokio::time::sleep_until(started + Duration::from_millis(600)).await;
+        serve(fixture.remote, fixture.acceptor, HYBRID, 0x31).await
+    });
+    let driver = tokio::spawn(attempt.run_tls(
+        peer,
+        fixture.client,
+        |_| panic!("held CA verification reached desktop policy"),
+        async |_| panic!("held CA verification entered CredSSP"),
+    ));
+    soon(&mut held.entered).await.unwrap();
+    let outcome = tokio::time::timeout_at(started + Duration::from_millis(1300), driver).await;
+    assert_eq!(
+        outcome.ok().map(Result::unwrap),
+        Some(Err(Error::HandshakeTimedOut)),
+        "TLS must share the same deadline with CA verification"
+    );
+    assert_eq!(soon(server).await.unwrap(), b"");
+    held.release().await;
 }
 
 #[tokio::test]
@@ -641,25 +1132,16 @@ async fn gateway_uses_its_captured_consent_owner_before_desktop_tls() {
         },
     ) = fixture();
     let (consent, mut requested) = oneshot::channel();
-    let mut route = direct_route(NAME);
-    route.upstream = Upstream::Gateway {
-        via: Box::new(route.upstream),
-        gateway: gateway::Address {
-            host: NAME.into(),
-            port: 443,
-        },
-        account: gateway::Account {
+    let route = gateway_route(
+        NAME,
+        gateway::Account {
             username: String::new(),
             domain: None,
             password: String::new(),
         },
-        target: gateway::Address {
-            host: "desktop.test".into(),
-            port: 3389,
-        },
-        client_name: "fixture".into(),
-    };
-    route.gateway_owner = Arc::new(RefuseGateway(Mutex::new(Some(consent))));
+        false,
+        consent,
+    );
     let (attempt, proof) = admit_route(&proxies, [raw].into(), route);
     let server = tokio::spawn(async move {
         let Ok(mut tls) = acceptor.accept(remote).await else {
@@ -687,6 +1169,26 @@ async fn gateway_uses_its_captured_consent_owner_before_desktop_tls() {
         b"",
         "refused gateway authentication bytes"
     );
+}
+
+#[tokio::test]
+async fn approved_gateway_carries_the_desktop_nla_and_tls_on_its_target_channel() {
+    let proxies = Proxies::default();
+    let (to_desktop, fixture) = fixture();
+    let (raw, gateway_socket) = duplex(8192);
+    let (account, gateway_leaf, gateway) = gateway::tests::tunnel(gateway_socket, to_desktop);
+    let (consent, mut observed) = oneshot::channel();
+    let route = gateway_route("gateway.test", account, true, consent);
+    let (attempt, peer) = admit_route(&proxies, [raw].into(), route);
+    let mut running = start(fixture, attempt, peer, HYBRID_EX, 0x72);
+    let decision = running.decision().await;
+    let (gateway_fingerprint, valid) = observed.try_recv().unwrap();
+    assert_eq!(gateway_fingerprint, fingerprint_of(&gateway_leaf));
+    assert!(!valid, "gateway fixture is self-signed");
+    assert_ne!(decision.certificate.fingerprint, gateway_fingerprint);
+    decision.reply.send(Ok(())).unwrap();
+    running.finish(Ok(()), AUTH).await;
+    assert_eq!(soon(gateway).await.unwrap(), ("desktop.test".into(), 3389));
 }
 
 #[tokio::test]
@@ -718,4 +1220,46 @@ async fn stalled_negotiation_uses_the_native_handshake_deadline() {
     );
     assert!(matches!(requested.try_recv(), Err(TryRecvError::Closed)));
     drop(remote);
+}
+
+#[tokio::test]
+async fn stalled_tls_after_nla_uses_the_native_handshake_deadline() {
+    let proxies = Proxies::default();
+    let (
+        raw,
+        Fixture {
+            mut remote,
+            mut client,
+            ..
+        },
+    ) = fixture();
+    client.handshake_timeout = Duration::from_millis(300);
+    let (attempt, peer) = admit(&proxies, raw, NAME);
+    let server = tokio::spawn(async move {
+        assert!(negotiate(&mut remote, &HYBRID).await);
+        let mut received = Vec::new();
+        remote.read_to_end(&mut received).await.unwrap();
+        assert_eq!(
+            received.first(),
+            Some(&0x16),
+            "peer received a TLS handshake record"
+        );
+        assert_eq!(
+            received.get(5),
+            Some(&1),
+            "peer received the TLS ClientHello before EOF"
+        );
+    });
+    assert_eq!(
+        soon(attempt.run_tls(
+            peer,
+            client,
+            |_| panic!("stalled TLS reached desktop policy"),
+            async |_| panic!("stalled TLS entered CredSSP"),
+        ))
+        .await,
+        Err(Error::HandshakeTimedOut),
+        "TLS handshake must still have a deadline",
+    );
+    soon(server).await.unwrap();
 }

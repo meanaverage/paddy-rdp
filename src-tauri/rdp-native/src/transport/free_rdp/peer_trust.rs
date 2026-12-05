@@ -1,17 +1,19 @@
 //! The native RDP connection stays here until its own certificate has been accepted.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustls::{server::ParsedCertificate, ClientConfig};
-use rustls_platform_verifier::BuilderVerifierExt;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{server::ParsedCertificate, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
-use super::{gateway, while_live, Attempt, Error, Route, Upstream, VerifiedPeer};
+use super::{gateway, while_live, Attempt, Error, Generation, Route, Upstream, VerifiedPeer};
 use crate::transport::{
-    fingerprint_of, open_direct, read_tlv, read_tpkt, DesktopCertificate, Duplex, HANDSHAKE_TIMEOUT,
+    fingerprint_of, open_direct, read_tlv, read_tpkt, AnyCertificate, DesktopCertificate, Duplex,
+    HANDSHAKE_TIMEOUT,
 };
 
 // X.224 Connection Request with RDP_NEG_REQ for HYBRID and HYBRID_EX only.
@@ -20,24 +22,115 @@ const NLA_REQUEST: [u8; 19] = [
 ];
 
 pub(super) struct DesktopTls {
-    connector: TlsConnector,
+    verify: Box<dyn FnOnce(PeerEvidence) -> Result<ServerCertVerified, rustls::Error> + Send>,
+    verification_slots: &'static Semaphore,
     handshake_timeout: Duration,
 }
 
+// Bound concurrent platform calls across attempts, including work that outlives its stream.
+static PLATFORM_VERIFICATION_SLOTS: Semaphore = Semaphore::const_new(4);
+
 impl DesktopTls {
-    pub(super) fn platform() -> Result<Self, Error> {
-        let mut config =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .and_then(|builder| builder.with_platform_verifier())
-                .map_err(|error| Error::Tls(error.to_string()))?
-                .with_no_client_auth();
-        // RDP has historically connected without SNI. The verifier still checks the captured name.
-        config.enable_sni = false;
-        Ok(Self {
-            connector: TlsConnector::from(Arc::new(config)),
-            handshake_timeout: HANDSHAKE_TIMEOUT,
+    pub(super) fn platform() -> Self {
+        Self::with_platform_verifier(|| {
+            rustls_platform_verifier::Verifier::new(rustls::crypto::ring::default_provider().into())
         })
+    }
+
+    fn with_platform_verifier(
+        build: impl FnOnce() -> Result<rustls_platform_verifier::Verifier, rustls::Error>
+            + Send
+            + 'static,
+    ) -> Self {
+        Self {
+            verify: Box::new(move |evidence| evidence.verify_with(&build()?)),
+            verification_slots: &PLATFORM_VERIFICATION_SLOTS,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    async fn verify_peer(self, evidence: PeerEvidence) -> Result<(), Error> {
+        let permit = self
+            .verification_slots
+            .acquire()
+            .await
+            .expect("desktop verification semaphore is never closed");
+        let verify = self.verify;
+        // Cancellation drops the join handle while the blocking call retains its permit.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify(evidence)
+        })
+        .await
+        .map_err(|error| Error::Tls(error.to_string()))?
+        .map_err(|error| Error::Tls(error.to_string()))?;
+        Ok(())
+    }
+}
+
+struct PeerEvidence {
+    leaf: CertificateDer<'static>,
+    intermediates: Vec<CertificateDer<'static>>,
+    name: ServerName<'static>,
+    staple: Vec<u8>,
+}
+
+impl PeerEvidence {
+    fn verify_with(
+        &self,
+        verifier: &dyn ServerCertVerifier,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        verifier.verify_server_cert(
+            &self.leaf,
+            &self.intermediates,
+            &self.name,
+            &self.staple,
+            UnixTime::now(),
+        )
+    }
+}
+
+/// Retain the staple from this handshake. rustls exposes the chain on the stream
+/// and still verifies the server's handshake signatures before returning it.
+#[derive(Debug)]
+struct DesktopHandshake {
+    staple: Mutex<Vec<u8>>,
+    signatures: AnyCertificate,
+}
+
+impl ServerCertVerifier for DesktopHandshake {
+    fn verify_server_cert(
+        &self,
+        _leaf: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        staple: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.staple.lock().unwrap() = staple.to_vec();
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_verify_schemes()
     }
 }
 
@@ -57,6 +150,19 @@ pub(super) struct CertificateDecision {
     pub(super) reply: oneshot::Sender<Result<(), String>>,
 }
 
+impl CertificateDecision {
+    fn request(
+        generation: &Generation,
+        certificate: DesktopCertificate,
+        send: impl FnOnce(Self),
+    ) -> Result<oneshot::Receiver<Result<(), String>>, Error> {
+        // Reserve the one-shot while live. The host callback can itself retire the attempt.
+        let (reply, decision) = while_live(generation, oneshot::channel).map_err(Error::Revoked)?;
+        send(Self { certificate, reply });
+        Ok(decision)
+    }
+}
+
 impl Attempt {
     /// Construct the native continuation at the live handoff and poll it inside the attempt.
     /// The adapter supplies an async function so it does no work while the watch guard is held.
@@ -69,10 +175,11 @@ impl Attempt {
     ) -> Result<(), Error> {
         let generation = self.registration.0.generation.clone();
         self.run(peer, |route| async move {
-            let (stream, x224_confirm) =
-                tokio::time::timeout(tls.handshake_timeout, route.connect_tls(tls.connector))
-                    .await
-                    .map_err(|_| Error::HandshakeTimedOut)??;
+            let (stream, x224_confirm) = tokio::select! {
+                biased;
+                _ = tokio::time::sleep(tls.handshake_timeout) => return Err(Error::HandshakeTimedOut),
+                result = route.connect_tls(tls) => result?,
+            };
             let leaf = stream
                 .get_ref()
                 .1
@@ -86,9 +193,7 @@ impl Attempt {
                 reason: String::new(),
                 without_nla: false,
             };
-            let (reply, decision) = oneshot::channel();
-            request_policy(CertificateDecision { certificate, reply });
-            decision
+            CertificateDecision::request(&generation, certificate, request_policy)?
                 .await
                 .map_err(|_| Error::PolicyClosed)?
                 .map_err(Error::CertificateRefused)?;
@@ -108,7 +213,7 @@ impl Attempt {
 }
 
 impl Route {
-    async fn connect_tls(self, tls: TlsConnector) -> Result<(DesktopStream, Vec<u8>), Error> {
+    async fn connect_tls(self, tls: DesktopTls) -> Result<(DesktopStream, Vec<u8>), Error> {
         let authorized = self.authorized;
         let ssh = Some(self.ssh.as_ref());
         let mut raw = match &authorized.upstream {
@@ -146,10 +251,38 @@ impl Route {
             return Err(Error::WithoutNla);
         };
 
-        let stream = tls
-            .connect(authorized.server_name, raw)
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let handshake = Arc::new(DesktopHandshake {
+            staple: Mutex::default(),
+            signatures: AnyCertificate(provider.clone()),
+        });
+        // Use a fresh verifier and client config for this connection. RDP connects without SNI.
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::Tls(error.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(handshake.clone())
+            .with_no_client_auth();
+        config.enable_sni = false;
+        let name = authorized.server_name;
+        let stream = TlsConnector::from(Arc::new(config))
+            .connect(name.clone(), raw)
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
+        let (leaf, intermediates) = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.split_first())
+            .ok_or(Error::MissingPeerKey)?;
+        let staple = std::mem::take(&mut *handshake.staple.lock().unwrap());
+        tls.verify_peer(PeerEvidence {
+            leaf: leaf.clone(),
+            intermediates: intermediates.to_vec(),
+            name,
+            staple,
+        })
+        .await?;
         Ok((stream, confirm))
     }
 }
