@@ -476,6 +476,7 @@ export class RemoteDesktopSettingsComponent implements OnInit, OnDestroy {
             for (const section of sections) {
                 const heading = section.querySelector(':scope > h4')
                 if (heading && (sections.length === 1 || heading.textContent?.trim() === tab.title)) {
+                    section.setAttribute('data-setting-anchor', heading.textContent.trim())
                     heading.remove()
                 }
             }
