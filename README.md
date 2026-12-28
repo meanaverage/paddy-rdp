@@ -8,6 +8,8 @@ The trusted host can capture a workspace page with `Proxies::capture_free_rdp_pa
 
 The private FreeRDP transport owner captures the route, certificate name, SSH page and gateway consent owner. Its driver requires a verified peer for the registered origin and attempt. It negotiates NLA and verifies the desktop's handshake signature on the native TLS stream. The system verifier then checks that stream's certificate chain, captured name and stapled OCSP response on a bounded blocking pool. One handshake deadline covers connection setup, TLS negotiation, and the wait for system verification, including admission to the pool. Timeout or retirement closes the attempt's stream even while a system trust call is still running. After system verification, the driver waits for the desktop policy's one-time decision on that stream's leaf fingerprint. The native continuation borrows the accepted stream and its CredSSP public key within the attempt's lifetime. Production dispatches IronRDP until a FreeRDP adapter can use that continuation and defer credentials. The adapter also needs attempt-scoped gateway pump and socket buffers.
 
+A host that opens a saved profile for an agent uses `RemoteDesktopService.resolveLaunch(id)`, `launchTab(specification)` and the tab's `startLaunch()` (`rdp-plugin/src/launch.ts`). The first resolves a directly connected profile to one plain specification, or says why it cannot be launched; the tab made from it connects to nothing before its start, and then to exactly that specification, which also bounds what the desktop shares while the tab is open.
+
 ## Contents
 
 - `rdp-plugin/`: frontend, IronRDP assets, packaged FreeRDP worker assets and licenses.

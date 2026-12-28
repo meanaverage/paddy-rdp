@@ -26,6 +26,14 @@ export class AccountRevisions {
         } catch { return false }
     }
 
+    /** Whether another window changed the account since `revision`, which this window's settings may not say yet. */
+    superseded (id: string, revision: string): boolean {
+        try {
+            const shared = this.storage().getItem(PREFIX + id)
+            return shared !== null && shared !== revision
+        } catch { return false }
+    }
+
     /** Synchronous publication: older writers fail their next check, including one already waiting on a store. */
     change (id: string): string {
         if (!this.coordinated()) { throw new Error('Saved account changes are unavailable. Restart or update Tabby and try again.') }

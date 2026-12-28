@@ -1,6 +1,6 @@
 import { Injectable, NgZone } from '@angular/core'
 import { Subject } from 'rxjs'
-import { AppService, ConfigService, NotificationsService, PlatformService, ProfilesService, SelectorService, SplitTabComponent } from 'tabby-core'
+import { AppService, BaseTabComponent, ConfigService, NewTabParameters, NotificationsService, PlatformService, ProfilesService, SelectorService, SplitTabComponent } from 'tabby-core'
 import { execFile } from 'child_process'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -24,6 +24,7 @@ import { NewAccountInput, STYLE as ACCOUNT_FORM_STYLE } from './accountForm'
 import { createDesktopNotice, FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
 import { configText, desktopIdOf, DesktopSpec, desktopsFor, DIRECT_KEY, entryText, ExtraDesktopConfig, isDesktopEntry, keyFields, keyParts, keyUser, OWN_DESKTOP, OwnDesktopFound, isLoginOf, sessionKey, signsInAs, specOf, userScope, xrdpUnasked } from './desktops'
 import { RemoteDesktopHelp } from './help'
+import { DesktopOpening, launchOf, LaunchResolution, LaunchSpecification, launchSpecification, PaneLaunch } from './launch'
 import { configNumber, OSD_STYLE, OsdSettings, osdSettings, renderOsd } from './osd'
 import { MAX_RDP_FILE, MICROPHONE_NOTE, parseRdpFile } from './rdpFile'
 import { prepareRemoteDesktop, RemoteDesktopEndpoint } from './remoteSetup'
@@ -411,6 +412,10 @@ export class DesktopSession {
      * reopen), since the server can bring one about whenever it likes by dropping the connection.
      */
     clipboardCap: ClipboardMode = 'both'
+    /** What an agent's launch was approved for, when one opened the pane: this session goes no further. */
+    launch?: LaunchSpecification
+    /** Why the sign-in was last refused, while the person is asked for another. */
+    signInRefused: string | null = null
     /** Stops the sending of this computer's clipboard on this connection. */
     stopSending: (() => void) | null = null
     pendingClipboardCopy?: () => (() => Promise<void>) | undefined
@@ -1298,6 +1303,11 @@ export class RemoteDesktopService {
         return this.sessions.get(pane)?.pendingClipboardCopy?.()
     }
 
+    /** Why the pane's desktop can't go on without the person, though its session has not ended: its sign-in was refused. */
+    sessionFailure (pane: DesktopPane): string | null {
+        return this.sessions.get(pane)?.signInRefused ?? null
+    }
+
     /** How far the clipboard of the pane's desktop was narrowed while it was open (DesktopSession.clipboardCap). */
     clipboardCapOf (pane: DesktopPane): ClipboardMode {
         return this.sessions.get(pane)?.clipboardCap ?? 'both'
@@ -2029,8 +2039,15 @@ export class RemoteDesktopService {
     /**
      * Shows a desktop over the pane: `desktopId` (see desktopsOf), or the one it has open, or the default. A pane
      * holds one desktop at a time; choosing another one replaces it.
+     *
+     * A pane an agent's launch opened (see PaneLaunch) shows only what was approved, and nothing before it was told to
+     * start. `onlyNew`: a desktop that is open in another pane is left as it is there.
      */
-    async showDesktop (pane: DesktopPane, desktopId?: string, options: { background?: boolean, viewOnly?: boolean, target?: RemoteTarget, clipboardCap?: ClipboardMode, initialSize?: RemoteSize } = {}): Promise<void> {
+    async showDesktop (pane: DesktopPane, desktopId?: string, options: { background?: boolean, viewOnly?: boolean, target?: RemoteTarget, clipboardCap?: ClipboardMode, initialSize?: RemoteSize, onlyNew?: boolean } = {}): Promise<DesktopOpening> {
+        const launch = launchOf(pane)
+        if (launch && !launch.started) {
+            return 'refused'
+        }
         this.prune()
         // A desktop asked for by id is one of the pane's own host's (the menus list those), not one of wherever ssh
         // typed in its console leads: an id from that list isn't to be looked up among the desktops of a machine the
@@ -2038,6 +2055,7 @@ export class RemoteDesktopService {
         // the id of the host's own.
         const requested = desktopId ? options.target ?? await this.targets.targetOf(pane) : undefined
         let session = this.sessions.get(pane)
+        let opening: DesktopOpening = 'already_open'
         // One that ended (the server can end it whenever it likes) is shown again as a new connection, which keeps to the
         // clipboard it was narrowed to (see clipboardCap), as a reconnect does: below, when it is the same desktop.
         const ended = session?.state === 'ended' ? session : undefined
@@ -2048,13 +2066,13 @@ export class RemoteDesktopService {
         if (!session) {
             const target = desktopId ? requested : options.target ?? await this.remoteFor(pane)
             if (target === undefined) {
-                return
+                return 'refused'
             }
             if (!target) {
                 // A remote desktop tab whose profile was changed to go through an SSH profile: that one opens over its tab.
                 this.notifications.error(isRDPTab(pane) ? `${pane.profile?.name ?? 'This profile'} no longer connects directly: open it from the profile list`
                     : 'No SSH connection found in this terminal')
-                return
+                return 'refused'
             }
             if (this.sessions.has(pane)) {
                 // Opened meanwhile (e.g. a double click); just show it, if it is the one asked for on the same remote.
@@ -2063,7 +2081,7 @@ export class RemoteDesktopService {
             const spec = desktopId ? this.desktopsOf(target).find(s => s.id === desktopId) : this.defaultDesktop(target)
             if (!spec) {
                 this.notifications.error('That desktop is no longer configured for this host')
-                return
+                return 'refused'
             }
             this.lastUsed.set(target.key, spec.id)
             const key = sessionKey(target, spec)
@@ -2071,6 +2089,9 @@ export class RemoteDesktopService {
             // One desktop per key and user: another client would only get an extra, empty monitor (GNOME), or take
             // over the session (Windows).
             const existing = this.paneWithDesktopFor(key, who)
+            if (existing && options.onlyNew) {
+                return 'already_open'
+            }
             if (existing) {
                 if (existing.parent instanceof SplitTabComponent && existing.parent === pane.parent) {
                     // Next to it, moving the focus there would go unnoticed.
@@ -2087,6 +2108,7 @@ export class RemoteDesktopService {
                 return this.showDesktop(existing)
             }
             const created = new DesktopSession(pane.element.nativeElement, key, spec, user, who)
+            created.launch = launch?.specification
             created.initialSize = options.initialSize && { ...options.initialSize }
             created.onHelp = message => this.help.explain(message)
             this.startDiagnostics(created)
@@ -2102,7 +2124,7 @@ export class RemoteDesktopService {
             if (options.viewOnly || ended?.key === key && ended.viewOnly) {
                 created.setViewOnly(true)
             }
-            const cap = narrowest(options.clipboardCap ?? 'both', ended?.key === key ? ended.clipboardCap : 'both')
+            const cap = narrowest(options.clipboardCap ?? 'both', ended?.key === key ? ended.clipboardCap : 'both', launch?.specification.sharing.clipboard ?? 'both')
             if (cap !== 'both') {
                 created.clipboardCap = cap
             }
@@ -2131,9 +2153,10 @@ export class RemoteDesktopService {
             })
             created.onDispose(() => blurred.unsubscribe())
             this.connect(pane, target, spec, created)
+            opening = 'started'
         }
         if (options.background) {
-            return
+            return opening
         }
         session.setVisible(true)
         session.overlay.classList.toggle('trd-broadcast-on', this.isBroadcast(pane))
@@ -2143,6 +2166,35 @@ export class RemoteDesktopService {
         this.labelOnFocus(pane, session)
         const shown = session
         setTimeout(() => this.followPane(pane, shown))
+        return opening
+    }
+
+    /**
+     * What an agent's launch of the saved RDP profile `id` would connect with now, whole, or why it can't be launched.
+     * Read here once, for the person to approve: the launch opens that (see launchTab), not the profile as it is then.
+     */
+    resolveLaunch (id: string): LaunchResolution {
+        const profiles = this.config.store.profiles
+        const saved = (Array.isArray(profiles) ? profiles : []).find((p: any) => p?.id === id && p.type === RDP_PROFILE_TYPE)
+        if (!id || !saved) {
+            return { refusal: 'PROFILE_NOT_FOUND: The saved remote desktop profile no longer exists.' }
+        }
+        return launchSpecification({ id, name: saved.name }, this.profiles.getConfigProxyForProfile(saved).options, this.config.store.remoteDesktop, this.settings(), this.sharedFolders())
+    }
+
+    /** The tab for an approved launch. It connects to nothing before RDPTabComponent.startLaunch. */
+    async launchTab (specification: LaunchSpecification): Promise<NewTabParameters<BaseTabComponent> | null> {
+        const { destination, sharing } = specification
+        const saved = (this.config.store.profiles ?? []).find((p: any) => p?.id === specification.profile_id && p.type === RDP_PROFILE_TYPE)
+        // Every option by name: one left out would come from the type's defaults, a route among them.
+        const params = await this.profiles.newTabParametersForProfile({
+            id: specification.profile_id, type: RDP_PROFILE_TYPE, name: specification.profile_name, icon: saved?.icon, color: saved?.color,
+            options: {
+                host: destination.host, port: destination.port, kind: destination.kind, username: specification.username ?? '', domain: specification.domain ?? '',
+                account: specification.account?.id ?? null, via: '', gateway: '', gatewayAccount: null, clipboard: sharing.clipboard_from_setting ? '' : sharing.clipboard,
+            },
+        } as any)
+        return params && { ...params, inputs: { ...params.inputs, launch: new PaneLaunch(specification) } }
     }
 
     /** Each pane's `desk` requests, one at a time (see DeskGate). */
@@ -2679,6 +2731,15 @@ export class RemoteDesktopService {
         return sharedFolders(this.config.store.remoteDesktop)
     }
 
+    /** The folders a desktop gets: for an agent's launch, those approved for it that are still shared, no more open than either. */
+    private foldersFor (session: DesktopSession): SharedFolder[] {
+        const shared = this.sharedFolders()
+        return !session.launch ? shared : session.launch.sharing.shared_folders.flatMap(approved => {
+            const now = shared.find(f => f.path === approved.path)
+            return now ? [{ path: approved.path, name: approved.name, readOnly: approved.read_only || now.readOnly }] : []
+        })
+    }
+
     /** Replaces the shared folders; applies to desktops connecting from now on. */
     setSharedFolders (folders: SharedFolder[]): void {
         this.config.store.remoteDesktop.sharedFolders = folders.map(f => ({ path: f.path, name: f.name, readOnly: f.readOnly }))
@@ -2724,6 +2785,9 @@ export class RemoteDesktopService {
         return {
             ...settings,
             sharpness: this.sharpnessFor(session.key) ?? settings.sharpness,
+            // (an agent's launch: nothing the person did not approve, also when a setting was turned on since)
+            sound: settings.sound && session.launch?.sharing.sound !== false,
+            microphone: settings.microphone && session.launch?.sharing.microphone !== false,
             clipboard: narrowest(session.spec.clipboard ?? settings.clipboard, session.clipboardCap),
         }
     }
@@ -2797,7 +2861,7 @@ export class RemoteDesktopService {
      * up (run() reads the setting again where it makes the microphone). Turned on, it takes the next connection.
      */
     private applyMicrophone (session: DesktopSession): void {
-        if (!this.settings().microphone) {
+        if (!this.settingsFor(session).microphone) {
             session.mic?.turnOff()
         }
     }
@@ -3138,7 +3202,7 @@ export class RemoteDesktopService {
             return
         }
         session.log.push('microphone: sent to this desktop again')
-        if (this.settings().microphone) {
+        if (this.settingsFor(session).microphone) {
             session.mic?.turnOn()
         }
         this.changed$.next()
@@ -3610,7 +3674,10 @@ export class RemoteDesktopService {
                     session.status('Sign-in cancelled.', [{ label: 'Sign in', run: () => this.reopen(pane, spec) }])
                     return
                 }
+                // (here: the sign-in waited for a keychain or for the person)
+                this.checkLaunchAccount(session.launch)
                 endpoint = asked
+                session.signInRefused = null
                 session.remote = target
                 session.pinnedCertificate = asked.certificate ?? null
                 // A gateway with a saved account of its own: its password, asked for when there is none or it was refused.
@@ -3678,6 +3745,8 @@ export class RemoteDesktopService {
                     await forgetCredentials(session.credentialKey)
                     retryError = outcome.signInFailed
                     endpoint = null
+                    session.signInRefused = outcome.signInFailed
+                    this.changed$.next()
                     continue
                 }
                 if (spec.wake && !outcome.connected && !outcome.signInFailed && alive()) {
@@ -3709,6 +3778,18 @@ export class RemoteDesktopService {
             if (alive()) {
                 this.afterEnd(pane, target, spec, session, { connected: false, error: e?.message ?? String(e) })
             }
+        }
+    }
+
+    /** An agent's launch signs in with the saved account as it was approved: changed or removed since, it connects no more. */
+    checkLaunchAccount (launch: LaunchSpecification | undefined): void {
+        const approved = launch?.account
+        if (!approved) {
+            return
+        }
+        const account = this.accounts().find(a => a.id === approved.id)
+        if (!account || signInName(account) !== approved.sign_in || (account.credentialRevision ?? '') !== approved.revision || this.accountRevisions.superseded(approved.id, approved.revision)) {
+            throw new Error(`The saved account "${approved.name}" changed after this launch was approved. Open the profile again to connect with it as it is now.`)
         }
     }
 
@@ -4451,7 +4532,7 @@ export class RemoteDesktopService {
             session.mic = null
             // The setting as it is now: `settings` was read before the wait for H.264 above, and turned off meanwhile it
             // found no microphone here to stop (see applyMicrophone).
-            if (this.settings().microphone && !basic && typeof rdp.audioInput === 'function') {
+            if (this.settingsFor(session).microphone && !basic && typeof rdp.audioInput === 'function') {
                 const ui = session.ui
                 const mic: Microphone = new Microphone(
                     pcm => ui.invokeExtension(rdp.audioInputData(pcm)),
@@ -4471,7 +4552,7 @@ export class RemoteDesktopService {
             // do. Also skipped with no folder shared: the server then sees no drive device at all.
             session.drives?.dispose()
             session.drives = null
-            const folders = this.sharedFolders()
+            const folders = this.foldersFor(session)
             if (folders.length && spec.kind !== 'gnome' && !basic && typeof rdp.driveRedirection === 'function') {
                 session.drives = new SharedDrives(folders, m => session.log.push(m), session.proxy ?? undefined)
                 config.withExtension(rdp.driveRedirection(session.drives))
