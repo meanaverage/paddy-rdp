@@ -413,6 +413,8 @@ export class DesktopSession {
     clipboardCap: ClipboardMode = 'both'
     /** What an agent's launch was approved for, when one opened the pane: this session goes no further. */
     launch?: LaunchSpecification
+    /** Why the sign-in was last refused, while the person is asked for another. */
+    signInRefused: string | null = null
     /** Stops the sending of this computer's clipboard on this connection. */
     stopSending: (() => void) | null = null
     /** The shared folders as drives on the remote (see drives.ts), when there were any at connect. */
@@ -1279,6 +1281,11 @@ export class RemoteDesktopService {
     /** The desktop this pane shows or has open, if any. */
     desktopOf (pane: DesktopPane): DesktopSpec | null {
         return this.sessions.get(pane)?.spec ?? null
+    }
+
+    /** Why the pane's desktop can't go on without the person, though its session has not ended: its sign-in was refused. */
+    sessionFailure (pane: DesktopPane): string | null {
+        return this.sessions.get(pane)?.signInRefused ?? null
     }
 
     /** How far the clipboard of the pane's desktop was narrowed while it was open (DesktopSession.clipboardCap). */
@@ -3649,6 +3656,7 @@ export class RemoteDesktopService {
                 // (here: the sign-in waited for a keychain or for the person)
                 this.checkLaunchAccount(session.launch)
                 endpoint = asked
+                session.signInRefused = null
                 session.remote = target
                 session.pinnedCertificate = asked.certificate ?? null
                 // A gateway with a saved account of its own: its password, asked for when there is none or it was refused.
@@ -3716,6 +3724,8 @@ export class RemoteDesktopService {
                     await forgetCredentials(session.credentialKey)
                     retryError = outcome.signInFailed
                     endpoint = null
+                    session.signInRefused = outcome.signInFailed
+                    this.changed$.next()
                     continue
                 }
                 if (spec.wake && !outcome.connected && !outcome.signInFailed && alive()) {
