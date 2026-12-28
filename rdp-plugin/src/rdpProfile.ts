@@ -12,6 +12,7 @@ import { newAccountOption } from './accountForm'
 import { CLIPBOARD_LABELS, ClipboardMode, ownClipboard } from './clipboard'
 import { configText, desktopIdOf, signsInAs } from './desktops'
 import { parseGateway } from './gateway'
+import { LaunchStart, PaneLaunch } from './launch'
 import { configNumber } from './osd'
 import { isConnected, isSSHTab } from './ssh'
 import { RDP_PROFILE_TYPE, RemoteTargets } from './targets'
@@ -78,6 +79,8 @@ rdp-tab .trd-rdp-idle { position: absolute; inset: 0; display: flex; flex-direct
 })
 export class RDPTabComponent extends BaseTabComponent implements OnInit {
     profile!: RDPProfile
+    /** Set for a tab an agent's launch opened (see RemoteDesktopService.launchTab): it opens nothing until startLaunch(). */
+    launch?: PaneLaunch
     private idle!: HTMLElement
 
     constructor (
@@ -101,17 +104,40 @@ export class RDPTabComponent extends BaseTabComponent implements OnInit {
         this.element.nativeElement.appendChild(this.idle)
         this.subscribeUntilDestroyed(this.desktop.changed$, () => this.update())
         this.update()
-        // Once the tab is laid out, so that the first connection gets the pane's size.
-        setTimeout(() => this.open(true))
+        if (!this.launch) {
+            // Once the tab is laid out, so that the first connection gets the pane's size.
+            setTimeout(() => this.open(true))
+        }
+    }
+
+    /**
+     * Starts the launch this tab was opened for, once: the connection to exactly its specification begins before this
+     * returns, and the answer says whether it did. A desktop open in another pane stays there, as it is.
+     */
+    async startLaunch (): Promise<LaunchStart> {
+        if (!this.launch || this.launch.started) {
+            return { status: 'refused', message: 'This tab has no launch waiting to start.' }
+        }
+        try {
+            this.desktop.checkLaunchAccount(this.launch.specification)
+        } catch (e: any) {
+            return { status: 'refused', message: e.message }
+        }
+        this.launch.started = true
+        // (nothing is waited for: a remote desktop tab's target is known at once)
+        void this.targets.targetOf(this)
+        const target = this.targets.cached(this)
+        return { status: target ? await this.desktop.showDesktop(this, undefined, { target, onlyNew: true }) : 'refused' }
     }
 
     private update (): void {
-        const o = this.profile.options
+        const bound = this.launch?.specification.destination
+        const o = bound ? { ...bound, via: '' } : this.profile.options
         const text = o.via
             ? `${this.profile.name} goes through an SSH profile that no longer exists. Choose another in its profile settings.`
             : `${this.profile.name} (${formatAddress(o.host, o.port || 3389)}) is not connected.`
         this.idle.querySelector('.trd-rdp-idle-text')!.textContent = text
-        this.idle.querySelector('button')!.style.display = o.via ? 'none' : ''
+        this.idle.querySelector('button')!.style.display = o.via || this.launch?.started === false ? 'none' : ''
         this.idle.style.display = this.desktop.has(this) ? 'none' : ''
     }
 

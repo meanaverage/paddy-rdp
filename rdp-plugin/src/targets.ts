@@ -3,6 +3,7 @@ import { ConfigService, ProfilesService } from 'tabby-core'
 import { RemoteTargets as HostTargets, RemoteTarget, DesktopPane, isRDPTab, RDP_PROFILE_TYPE, Upstream } from 'tabby-tauri/remote/targets'
 import { DesktopSpec, DIRECT_KEY, isTargetKey, rekeyed, specOf } from './desktops'
 import { formatAddress } from './desktopForm'
+import { launchDesktop, launchOf } from './launch'
 import { forgetFormerKey, renameCredentials } from './signin'
 export { DesktopPane, RemoteTarget, NestedSSH, SystemSSHTarget, desktopPaneOf, isRDPTab, RDP_PROFILE_TYPE } from 'tabby-tauri/remote/targets'
 /** A remote desktop tab's RDP server, reached with a plain TCP connection from this computer (LAN, VPN). */
@@ -25,6 +26,12 @@ export class RemoteTargets extends HostTargets {
     constructor (private config: ConfigService, private profiles: ProfilesService) { super() }
     protected profileTarget (pane: DesktopPane): RemoteTarget | null | undefined {
         if (!isRDPTab(pane)) { return undefined }
+        const launch = launchOf(pane)
+        if (launch) {
+            // Opened by an agent: what was approved, for as long as the pane is there, whatever its profile says since.
+            const bound = launchDesktop(launch.specification)
+            return new DirectTarget(formatAddress(bound.host, bound.port), bound)
+        }
         const profile = this.savedProfile(pane)
         const spec = profile.options?.via ? null : specOf({ ...profile.options, name: profile.name, wake: undefined })
         return spec ? new DirectTarget(formatAddress(spec.host, spec.port), spec) : null

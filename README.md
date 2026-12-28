@@ -4,6 +4,8 @@ Paddy's trusted core component for remote desktops: IronRDP in the webview, nati
 
 Paddy pins this repository as a submodule at `components/paddy-rdp` and includes it by default. This is a source/build boundary; it is not yet a downloadable sandboxed plugin. Installation and updates still come from Paddy. The native transport accepts an explicit `SshHost` interface, so this repository cannot look up Paddy's SSH sessions itself. The host dispatches `rdp_proxy_start` directly after its trusted-webview check. At receipt, `SshHost::capture(owner)` supplies the SSH page for that webview. Its `SshPage::connect` resolves managed streams against that lifetime. The host calls `Proxies::reset(owner)` when the page retires. Reset drops its pending replies and invalidates queued starts, including when another page reuses the label.
 
+A host that opens a saved profile for an agent uses `RemoteDesktopService.resolveLaunch(id)`, `launchTab(specification)` and the tab's `startLaunch()` (`rdp-plugin/src/launch.ts`). The first resolves a directly connected profile to one plain specification, or says why it cannot be launched; the tab made from it connects to nothing before its start, and then to exactly that specification, which also bounds what the desktop shares while the tab is open.
+
 ## Contents
 
 - `rdp-plugin/`: frontend, IronRDP assets, licenses and asset checksums.
