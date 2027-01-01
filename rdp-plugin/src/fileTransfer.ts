@@ -452,7 +452,7 @@ export class FileTransfer {
     /** Where the last save went (for tests and "Show in Finder"). */
     lastSaved: string[] = []
     /** The copied files offered for a paste and not pasted yet (see pasteClipboardFiles). */
-    private pendingPaste: string | null = null
+    private pendingPaste: { key: string, automatic: boolean } | null = null
     /** Resolves when the remote has taken in the files last offered (its Format List Response): true if it accepted them. */
     private offerTaken: Promise<boolean> | null = null
     /**
@@ -801,7 +801,7 @@ export class FileTransfer {
      * links in copied folders that weren't followed, and `cut`, whether the copied folders held more than is sent (see
      * entriesFor), which the messages mention.
      */
-    send (files: any[], pasting = false, leftOut = 0, cut = false): Promise<void> | null {
+    send (files: any[], pasting: boolean | 'monitor' = false, leftOut = 0, cut = false): Promise<void> | null {
         const entries = bounded(files)
         const count = entries.filter(f => !f.isDirectory).length
         if (!count || !this.mayGoThere()) {
@@ -839,6 +839,9 @@ export class FileTransfer {
             this.unanswered = false
             const upload = this.provider.uploadFiles(entries)
             this.log(`files: offered ${count} to the remote${pasting ? ' (copied here, pasted there)' : ''}`)
+            // A passive offer may be replaced without a paste. The provider resolves the
+            // replaced upload too, so neither starting nor finishing it proves a paste.
+            if (pasting === 'monitor') { return upload.completion.catch((error: Error) => this.log(`files: upload: ${error.message}`)) }
             this.toast(pasting ? `Pasting ${plural(count, 'file')}…${note}` : `${plural(count, 'file')} ready: paste on the remote desktop (⌘V) to copy ${count === 1 ? 'it' : 'them'} there`, [], 0)
             return upload.completion.then(
                 () => { this.log('files: pasted on the remote'); this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`) },
@@ -876,17 +879,30 @@ export class FileTransfer {
         })
     }
 
+    /** The native monitor already reads while this element has the keyboard. A file offer
+     * uses the paths from that same revision, even if the clipboard has changed since. */
+    watchClipboard (clipboard: Clipboard & {
+        watchFiles?: (owner: Element, offer: (change: string, paths: string[]) => void) => void
+    }, owner: Element, current: () => boolean): void {
+        let last: string | undefined
+        clipboard.watchFiles?.(owner, (change, paths) => {
+            if (change === last || !current()) { return }
+            last = change
+            this.pasteClipboardFiles(paths)
+        })
+    }
+
     /**
      * ⌘V (Ctrl+V) on the desktop with files copied here (Finder, Explorer, Files): offers them on the remote clipboard
      * for that paste. True when it did, and the paste should wait a moment for the remote to see them; false when the
-     * clipboard holds no files, or these are already offered and not pasted yet, or this computer's clipboard doesn't
-     * go to the remote (then it isn't even read, and the keys paste what the remote has). Also true, with nothing
+     * clipboard holds no files or this computer's clipboard doesn't go to the remote (then it isn't even read,
+     * and the keys paste what the remote has). Also true, with nothing
      * offered and no paste (offerAnswered: false), when no file can go: the copied folders hold none that can (links
      * left out, or past the walk's limits), or what was copied is gone, links that lead nowhere, pipes or folders with
      * nothing in them; or they couldn't be read (a folder that can't be opened, or one found swapped for another while
      * it was read): the keys would paste whatever the remote had instead.
      */
-    pasteClipboardFiles (): boolean {
+    pasteClipboardFiles (copied?: string[]): boolean {
         if (!this.ways().toRemote) {
             return false
         }
@@ -895,13 +911,14 @@ export class FileTransfer {
         try {
             // Reading what was copied counts too: a file name on the clipboard that isn't one (a bad address) fails
             // here.
-            const paths = clipboardPaths()
+            const paths = copied ?? clipboardPaths()
             if (!paths.length) {
                 return false
             }
-            key = paths.join('\n')
-            if (this.pendingPaste === key) {
-                return false
+            key = JSON.stringify(paths)
+            if (this.pendingPaste?.key === key && !(copied && this.pendingPaste.automatic)) {
+                // A keyboard paste can arrive before the remote accepts the monitor's offer.
+                return true
             }
             found = entriesFor(paths)
         } catch (e: any) {
@@ -928,12 +945,20 @@ export class FileTransfer {
             this.nothingOffered = true
             return true
         }
-        const done = this.send(found.entries, true, found.leftOut, found.cut)
+        const done = this.send(found.entries, copied ? 'monitor' : true, found.leftOut, found.cut)
         if (!done) {
             return false
         }
-        this.pendingPaste = key
-        done.finally(() => { if (this.pendingPaste === key) this.pendingPaste = null })
+        const pending = this.pendingPaste = { key, automatic: !!copied }
+        if (copied) {
+            // A clipboard change advertises files without requesting a paste. Keep watching
+            // for the next copy, and allow the remote to paste an accepted offer later.
+            this.provider.resumeUploadMonitoring()
+            this.offerTaken!.then(ok => {
+                if (ok && this.pendingPaste === pending) { this.provider.clearPasteAckWatchdog() }
+            })
+        }
+        done.finally(() => { if (this.pendingPaste === pending) this.pendingPaste = null })
         return true
     }
 

@@ -4600,6 +4600,7 @@ export class RemoteDesktopService {
                 this.applySize(session, size)
             }
             this.desktopConnected(pane, session, endpoint, { width, height })
+            session.files.watchClipboard(navigator.clipboard, el, () => current() && !session.viewOnly && session.state === 'connected')
             let end: any
             try {
                 end = await info.run()
