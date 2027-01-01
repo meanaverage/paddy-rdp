@@ -1,0 +1,57 @@
+diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
+index 19c87bfe980a2f8a55ebe036a2ed00751f129783..77f6629ce434cdb0c5e6dddea2ece027adfe9884 100644
+--- a/crates/ironrdp-egfx/src/client.rs
++++ b/crates/ironrdp-egfx/src/client.rs
+@@ -1059,6 +1059,10 @@ impl GraphicsPipelineClient {
+
+         let mut queued = Vec::with_capacity(streams.len());
+         for (stream, main_view) in streams {
++            // An empty AVC444 view produces no picture and needs no decoder completion.
++            if stream.data.is_empty() {
++                continue;
++            }
+             let regions: Vec<ExclusiveRectangle> = if main_view {
+                 let regions: Vec<ExclusiveRectangle> = stream
+                     .rectangles
+diff --git a/crates/ironrdp-testsuite-core/tests/egfx/external_h264.rs b/crates/ironrdp-testsuite-core/tests/egfx/external_h264.rs
+index 16d6e74b4bfa123ae5e279ce972bba16a2687f2e..1f113e11e172a64c4701d917c33b729a4cfb1753 100644
+--- a/crates/ironrdp-testsuite-core/tests/egfx/external_h264.rs
++++ b/crates/ironrdp-testsuite-core/tests/egfx/external_h264.rs
+@@ -370,6 +370,37 @@ fn avc444_versions_are_advertised_by_a_handler_that_asks_for_them() {
+     assert_eq!(advertised(&mut client), [CapabilityVersion::V8]);
+ }
+
++#[test]
++fn empty_avc444_views_do_not_wait_for_a_decoder_callback() {
++    let mut client = client();
++    let sent = process_all(&mut client, &[start(1), avc444(Encoding::CHROMA, &[], None), end(1)]);
++    assert!(client.take_h264_frames().is_empty());
++    assert_eq!(acks(&sent), [(1, 0)]);
++
++    let sent = process_all(
++        &mut client,
++        &[start(2), avc444(Encoding::LUMA_AND_CHROMA, &[], Some(&[])), end(2)],
++    );
++    assert!(client.take_h264_frames().is_empty());
++    assert_eq!(acks(&sent), [(2, 0)]);
++
++    for (main, auxiliary, displayed) in [(IDR_ACCESS_UNIT, &[][..], true), (&[][..], IDR_ACCESS_UNIT, false)] {
++        let sent = process_all(
++            &mut client,
++            &[
++                start(2),
++                avc444(Encoding::LUMA_AND_CHROMA, main, Some(auxiliary)),
++                end(2),
++            ],
++        );
++        assert!(acks(&sent).is_empty());
++        let frames = client.take_h264_frames();
++        assert_eq!(frames.len(), 1);
++        assert_eq!(!frames[0].regions.is_empty(), displayed);
++        assert_eq!(acks(&client.complete_h264_frame(frames[0].id, None).unwrap()), [(2, 0)]);
++    }
++}
++
+ #[test]
+ fn avc444_main_views_are_shown_and_auxiliary_views_only_decoded() {
+     let mut client = client();
