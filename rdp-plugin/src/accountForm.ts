@@ -28,11 +28,13 @@ export function newAccountOption (
     label: (a: SavedAccount) => string,
     save: (input: NewAccountInput) => Promise<SavedAccount>,
     onChange: (id: string) => void,
-): void {
+): (value: string) => void {
     select.append(new Option('New account…', NEW_ACCOUNT))
     let last = select.value
     let form: HTMLFormElement | null = null
+    let submission = 0
     const close = () => {
+        submission++
         form?.remove()
         form = null
     }
@@ -84,18 +86,26 @@ export function newAccountOption (
                 field('username').focus()
                 return
             }
+            const attempt = ++submission
             try {
                 const account = await save({ name: field('name').value.trim(), username, domain: field('domain').value.trim(), password: field('password').value })
+                if (attempt !== submission) { return }
                 const option = new Option(label(account), account.id)
                 select.insertBefore(option, select.querySelector(`option[value="${NEW_ACCOUNT}"]`))
                 close()
                 select.value = account.id
                 select.dispatchEvent(new Event('change'))
             } catch (e: any) {
+                if (attempt !== submission) { return }
                 error.textContent = `Couldn't save it: ${e?.message ?? e}`
             }
         })
         select.insertAdjacentElement('afterend', form)
         field('name').focus()
     })
+    // Cancel returns to the active draft, including a group chosen while the form was open.
+    return value => {
+        last = value
+        if (!form) { select.value = value }
+    }
 }

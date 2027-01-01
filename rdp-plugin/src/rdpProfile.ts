@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, Injectable, Injector, NgZone, OnInit, ViewEncapsulation } from '@angular/core'
 import {
     BaseTabComponent, Command, CommandProvider, ConfigService, ConnectableProfile, NewTabParameters, PartialProfile,
-    ProfileSettingsComponent, ProfilesService, QuickConnectProfileProvider, RecoveryToken, TabRecoveryProvider,
+    ProfileSettingsComponent, ProfilesService, resolveProfileEdit, QuickConnectProfileProvider, RecoveryToken, TabRecoveryProvider,
 } from 'tabby-core'
 import { BaseTerminalTabComponent, TerminalDecorator } from 'tabby-terminal'
 import { RemoteDesktopService } from './desktop.service'
@@ -198,11 +198,14 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
      */
     private before!: { id: string, account: string, user: string, via: string, gateway: string }
     private connectionInputs?: { address: HTMLInputElement, gateway: HTMLInputElement }
+    private staged: { address?: string, gateway?: string } = {}
     changed?: () => void
+    rebind!: () => void
 
     get hasPendingChanges (): boolean {
         const inputs = this.connectionInputs
-        return !!inputs && (inputs.address.value !== inputs.address.defaultValue || inputs.gateway.value !== inputs.gateway.defaultValue)
+        return !!inputs && (resolveProfileEdit(this.staged.address, inputs.address.defaultValue).changed ||
+            resolveProfileEdit(this.staged.gateway, inputs.gateway.defaultValue).changed)
     }
 
     constructor (private element: ElementRef<HTMLElement>, private injector: Injector) { }
@@ -212,13 +215,6 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
         const account = () => `${o.username ?? ''}\n${o.domain ?? ''}\n${o.account ?? ''}`
         // No id for a new profile (no address yet): it has nothing saved to take along.
         this.before = { id: o.host ? desktopIdOf(o) : '', account: account(), user: signsInAs(o), via: o.via ?? '', gateway: o.gateway ?? '' }
-        this.rebind()
-    }
-
-    // Keep the opening desktop identity for save, even when the group supplies new defaults.
-    rebind (): void {
-        const previous = this.connectionInputs
-        const o = this.profile.options
         const root = this.element.nativeElement
         // In parts joined with +: package scanners such as Socket report a single string of a thousand or so characters
         // as possibly packed code.
@@ -274,15 +270,12 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
             </div>`
         const field = <T extends HTMLInputElement | HTMLSelectElement = HTMLInputElement>(name: string) => root.querySelector(`[name="${name}"]`) as T
         this.connectionInputs = { address: field('address'), gateway: field('gateway') }
-        const staged = (input: HTMLInputElement, initial: string, old?: HTMLInputElement) => {
-            input.defaultValue = initial
-            input.value = old && old.value !== old.defaultValue ? old.value : initial
+        for (const name of ['address', 'gateway'] as const) {
+            const input = this.connectionInputs[name]
+            input.addEventListener('input', () => { this.staged[name] = input.value === input.defaultValue ? undefined : input.value })
         }
-        staged(field('address'), o.host ? formatAddress(o.host, o.port || 3389) : '', previous?.address)
-        field<HTMLSelectElement>('kind').value = o.kind === 'gnome' || o.kind === 'xrdp' ? o.kind : 'windows'
-        field('username').value = o.username ?? ''
-        field('domain').value = o.domain ?? ''
-
+        const username = field('username')
+        const domain = field('domain')
         field('address').addEventListener('input', () => {
             const text = field('address').value
             const address = parseAddress(text)
@@ -290,73 +283,90 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
         })
         field<HTMLSelectElement>('kind').addEventListener('change', () => {
             const kind = field<HTMLSelectElement>('kind').value
-            o.kind = kind === 'gnome' || kind === 'xrdp' ? kind : 'windows'
+            this.profile.options.kind = kind === 'gnome' || kind === 'xrdp' ? kind : 'windows'
         })
         const desktop = this.injector.get(RemoteDesktopService)
         const accounts = desktop.accounts()
         const saved = field<HTMLSelectElement>('account')
         const label = (a: { name: string, username: string, domain?: string }) => `${a.name} (${signInName(a)})`
         saved.append(new Option('Ask for the account when connecting', ''), ...accounts.map(a => new Option(label(a), a.id)))
-        if (o.account && !accounts.some(a => a.id === o.account)) {
-            saved.append(new Option('(a saved account that no longer exists)', o.account))
+        const includeMissing = (select: HTMLSelectElement, id: string | null, text: string) => {
+            if (id && !Array.from(select.options).some(option => option.value === id)) {
+                select.append(new Option(text, id))
+            }
         }
-        saved.value = o.account ?? ''
         const ownAccount = () => root.querySelectorAll<HTMLElement>('[data-own-account]').forEach(el => { el.hidden = !!saved.value })
         // "New account…" at the end: a small form right here, so the profile being edited isn't left.
-        newAccountOption(saved, label, async input => {
+        const bindAccount = newAccountOption(saved, label, async input => {
             const { id, keychainError } = await desktop.saveAccount({ name: input.name, username: input.username, domain: input.domain }, input.password)
             if (keychainError) {
                 throw new Error(keychainError)
             }
             return desktop.accounts().find(a => a.id === id)!
-        }, id => { o.account = id })
+        }, id => { this.profile.options.account = id })
         saved.addEventListener('change', ownAccount)
-        ownAccount()
-        field('username').addEventListener('input', () => { o.username = field('username').value.trim() })
-        field('domain').addEventListener('input', () => { o.domain = field('domain').value.trim() })
+        username.addEventListener('input', () => { this.profile.options.username = username.value.trim() })
+        domain.addEventListener('input', () => { this.profile.options.domain = domain.value.trim() })
 
         // The gateway, and its separate account or sign-in prompt.
         const gateway = field('gateway')
         const gatewayAccount = field<HTMLSelectElement>('gatewayAccount')
-        staged(gateway, o.gateway ?? '', previous?.gateway)
         gatewayAccount.append(new Option('The same as the desktop\'s', ''), new Option('Ask for a gateway account when connecting', ASK_GATEWAY_ACCOUNT),
             ...accounts.map(a => new Option(label(a), a.id)))
-        if (o.gatewayAccount && o.gatewayAccount !== ASK_GATEWAY_ACCOUNT && !accounts.some(a => a.id === o.gatewayAccount)) {
-            gatewayAccount.append(new Option('(a saved account that no longer exists)', o.gatewayAccount))
-        }
-        gatewayAccount.value = o.gatewayAccount ?? ''
         const gatewayChanged = () => {
             const text = gateway.value.trim()
             root.querySelector('[data-for=gateway]')!.textContent = text && !parseGateway(text) ? 'A name or address, with :port if it isn\'t 443.' : ''
             root.querySelector<HTMLElement>('[data-gateway-account]')!.hidden = !text || gatewayAccount.options.length < 2
         }
         gateway.addEventListener('input', gatewayChanged)
-        gatewayAccount.addEventListener('change', () => { o.gatewayAccount = gatewayAccount.value })
-        gatewayChanged()
+        gatewayAccount.addEventListener('change', () => { this.profile.options.gatewayAccount = gatewayAccount.value })
 
         // Its own clipboard sharing, or the setting's (named, as it is now).
         const clipboard = field<HTMLSelectElement>('clipboard')
         clipboard.append(new Option(`As in Settings › Remote Desktop (${CLIPBOARD_LABELS[desktop.settings().clipboard].toLowerCase()})`, ''),
             ...(Object.entries(CLIPBOARD_LABELS) as [ClipboardMode, string][]).map(([mode, text]) => new Option(text, mode)))
-        clipboard.value = ownClipboard(o.clipboard) ?? ''
-        clipboard.addEventListener('change', () => { o.clipboard = clipboard.value as '' | ClipboardMode })
+        clipboard.addEventListener('change', () => { this.profile.options.clipboard = clipboard.value as '' | ClipboardMode })
 
         const via = field<HTMLSelectElement>('via')
-        via.addEventListener('change', () => { o.via = via.value })
+        via.addEventListener('change', () => { this.profile.options.via = via.value })
         root.querySelectorAll('input, select').forEach(control => {
             control.addEventListener(control.tagName === 'SELECT' ? 'change' : 'input', () => this.changed?.())
         })
+        let bindVia: (() => void) | undefined
+        // Keep the controls and any unfinished account form mounted. Only input events change staged edits.
+        this.rebind = () => {
+            const current = this.profile.options
+            const address = field('address')
+            address.defaultValue = current.host ? formatAddress(current.host, current.port || 3389) : ''
+            address.value = resolveProfileEdit(this.staged.address, address.defaultValue).value
+            gateway.defaultValue = current.gateway ?? ''
+            gateway.value = resolveProfileEdit(this.staged.gateway, gateway.defaultValue).value
+            field<HTMLSelectElement>('kind').value = current.kind === 'gnome' || current.kind === 'xrdp' ? current.kind : 'windows'
+            username.value = current.username ?? ''
+            domain.value = current.domain ?? ''
+            includeMissing(saved, current.account, '(a saved account that no longer exists)')
+            includeMissing(gatewayAccount, current.gatewayAccount, '(a saved account that no longer exists)')
+            bindAccount(current.account ?? '')
+            ownAccount()
+            gatewayAccount.value = current.gatewayAccount ?? ''
+            gatewayChanged()
+            clipboard.value = ownClipboard(current.clipboard) ?? ''
+            bindVia?.()
+        }
+        this.rebind()
         this.injector.get(ProfilesService).getProfiles().then(profiles => {
             const ssh = profiles.filter(p => p.type === 'ssh' && !p.isTemplate && p.id)
-            if (o.via && !ssh.some(p => p.id === o.via)) {
-                via.append(new Option('(an SSH profile that no longer exists)', o.via))
-            }
             via.append(...ssh.map(p => new Option(`Through ${p.name}`, p.id!)))
-            via.value = o.via ?? ''
+            bindVia = () => {
+                const id = this.profile.options.via
+                includeMissing(via, id, '(an SSH profile that no longer exists)')
+                via.value = id ?? ''
+            }
+            bindVia()
         }, () => null)
     }
 
-    save (): void {
+    save (): void | (() => void) {
         const o = this.profile.options
         if (this.connectionInputs) {
             const { address: addressInput, gateway: gatewayInput } = this.connectionInputs
@@ -371,8 +381,7 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
             root.querySelector('[data-for=gateway]')!.textContent = gatewayError
             if (addressError || gatewayError) {
                 ;(addressError ? addressInput : gatewayInput).focus()
-                // Tabby invokes this synchronous hook before cleaning the proxy and closing the modal. Throwing
-                // stops that Save operation; a return value would be ignored by the host.
+                // Refuse the write before preparing any change to saved credentials.
                 throw new Error(`Cannot save this RDP profile: ${addressError || gatewayError}`)
             }
             // Commit the two connection fields together only after both drafts pass validation.
@@ -382,33 +391,20 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
             o.gateway = gatewayText
         }
         const { id, account, user, via, gateway } = this.before
-        // Another profile for the same address keeps what it signs in with there (see RemoteDesktopService.directInUse).
-        const users = { user, except: this.profile.id }
-        if (!id) {
-            return
+        if (!id) { return }
+        const { id: profileId, name } = this.profile
+        const desktop = this.injector.get(RemoteDesktopService)
+        if (!o.host || (o.via ?? '') !== via) {
+            // Clearing a direct desktop or changing its route retires only its own saved sign-in.
+            if (via || !profileId) { return }
+            return () => { void desktop.forgetDesktop(id, true, `"${name}"`, { user, except: profileId }).catch(() => null) }
         }
-        if (!o.host) {
-            // A saved profile's address cleared: the desktop it led to is gone from it, as when the profile is removed
-            // (see RDPProfilesService.deleteProfile). Not for the type's or a group's defaults, which have no id of
-            // their own (an empty address is useful there): profiles that name that address keep what is saved for it.
-            if (!via && this.profile.id) {
-                this.injector.get(RemoteDesktopService).forgetDesktop(id, true, `"${this.profile.name}"`, users).catch(() => null)
-            }
-            return
-        }
-        if ((o.via ?? '') !== via) {
-            // Reached another way, it is another desktop. A direct one's saved passwords (through any gateway, the ones
-            // it had before included) and certificate were its own; one behind a host shares them with that host's
-            // desktop at the same address, so they stay.
-            if (!via) {
-                this.injector.get(RemoteDesktopService).forgetDesktop(id, true, `"${this.profile.name}"`, users).catch(() => null)
-            }
-            return
-        }
-        // Its saved password goes with its way there (see desktopEdited): another gateway is asked for again.
+        // Capture both identities before persistence. The draft can change while the write is pending.
+        const toId = desktopIdOf(o)
         const accountChanged = `${o.username ?? ''}\n${o.domain ?? ''}\n${o.account ?? ''}` !== account
-        this.injector.get(RemoteDesktopService).desktopEdited(id, desktopIdOf(o), accountChanged, !via, { from: gateway, to: o.gateway },
-            via ? undefined : { from: user, to: signsInAs(o), except: this.profile.id }).catch(() => null)
+        const gateways = { from: gateway, to: o.gateway }
+        const users = via ? undefined : { from: user, to: signsInAs(o), except: profileId }
+        return () => { void desktop.desktopEdited(id, toId, accountChanged, !via, gateways, users).catch(() => null) }
     }
 }
 
