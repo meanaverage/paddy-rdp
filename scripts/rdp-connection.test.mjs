@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { RdpFileTransferProvider } from '../rdp-plugin/vendor/iron-remote-desktop-rdp.js'
+import { runInNewContext } from 'node:vm'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -198,6 +199,7 @@ test('a focused clipboard revision offers files once and leaves monitoring ready
             completions.push(completed)
             return { completion: completed.promise }
         },
+        isPulling() { return false },
         resumeUploadMonitoring() { suppressed = false },
         clearPasteAckWatchdog() { disarmed++ },
     })
@@ -270,13 +272,28 @@ function connected(t) {
         state: 'connected', visible: true, overlay, ui: { ctrlV: () => sent.push('A') },
         focusDesktop() {}, log: [], allowed: true,
     }
+    const queued = [], written = []
+    function queue(files, current = () => true) {
+        const id = {}
+        provider.handleClipboardOffer(id, files)
+        queued.push({ id, current })
+    }
+    function write() {
+        for (const { id, current } of queued.splice(0)) {
+            if (current()) written.push(id)
+        }
+    }
     class Provider extends RdpFileTransferProvider {
-        sendInitiateFileCopy(entries) { announcements.push(entries[0].name) }
+        sendInitiateFileCopy(entries) { announcements.push(entries[0].name); queue(true) }
     }
     const files = session.files = new FileTransfer({ RdpFileTransferProvider: Provider }, overlay, () => {}, () => ({ toRemote: session.allowed }))
     files.toast = message => notices.push(message)
     const provider = files.provider
-    const transport = { offerClipboard() {}, onClipboardPaste() {}, invokeExtension() {} }
+    const transport = {
+        offerClipboard(_, current) { queue(false, current) },
+        onClipboardPaste() { queue(false) },
+        invokeExtension() {},
+    }
     provider.setSession(transport)
     files.submit = (_, error, data) => { assert.equal(error, false); chunks.push(Buffer.from(data)) }
     let observe, current = true
@@ -310,7 +327,8 @@ function connected(t) {
         replace: () => service.sessions.set(pane, { ...session, ui: { ctrlV: () => sent.push('B') } }),
         leave: () => { current = false },
         copy: (revision, file) => observe(revision, [file]),
-        answer: ok => provider.handleFormatListResponse(ok),
+        write, written,
+        answer(ok) { write(); provider.handleFormatListResponse(ok, written.shift()) },
         pull: (position, size) => provider.handleFileContentsRequest({ streamId: 7, index: 0, flags: 2, position, size }),
         paste(file, ctrlKey = true, metaKey = false) {
             globalThis.copiedPaths = [file]
@@ -338,6 +356,8 @@ test('a partial pull finishes before only the latest eligible copy is advertised
     f.pull(4, bytes.length - 4)
     await turn()
     assert.deepEqual(Buffer.concat(f.chunks), bytes)
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'], 'settlement cannot publish a captured path')
+    f.copy('3', other)
     assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts'])
     assert.equal(f.notices.filter(text => text.startsWith('Copied')).length, 1)
 })
@@ -354,7 +374,7 @@ test('explicit replacement never reports a cancelled upload as copied', async t 
 })
 
 for (const reason of ['connection', 'permission']) {
-    test('deferred file advertising rechecks ' + reason, async t => {
+    test('file advertising after a pull rechecks ' + reason, async t => {
         const f = connected(t)
         f.copy('1', local)
         f.answer(true)
@@ -363,8 +383,10 @@ for (const reason of ['connection', 'permission']) {
         f.copy('2', other)
         if (reason === 'connection') f.leave()
         else f.session.allowed = false
-        f.provider.failPendingUpload('interrupted')
+        if (reason === 'permission') f.files.revoke()
+        else f.provider.failPendingUpload('interrupted')
         await turn()
+        f.copy('2', other)
         assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
     })
 }
@@ -427,21 +449,87 @@ for (const change of ['none', 'accepted', 'replacement', 'UI', 'offer', 'revocat
     })
 }
 
-test('a retained file can finish a second pull before the deferred offer', async t => {
-    const f = connected(t)
-    f.copy('1', local)
-    f.answer(true)
-    const length = readFileSync(local).length
-    f.pull(0, length)
-    await turn()
-    f.pull(0, 4)
-    await turn()
-    f.copy('2', other)
-    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
-    f.pull(4, length - 4)
-    await turn()
-    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts'])
-})
+for (const transmit of [false, true]) {
+    test('file rejection survives a ' + (transmit ? 'transmitted' : 'canceled') + ' text offer and withdrawal', async t => {
+        const f = connected(t)
+        const source = readFileSync(new URL('../rdp-plugin/vendor/iron-remote-desktop.js', import.meta.url), 'utf8')
+        const [Desktop, Clipboard] = runInNewContext(source.slice(source.indexOf('class Ms {'), source.indexOf('function nr(t = window)')) + '\n[Ms, Is]', {
+            document, AbortController, console, __publicField: (target, key, value) => { target[key] = value },
+        })
+        const desktop = Object.assign(Object.create(Desktop.prototype), {
+            session: f.transport, module: { ClipboardData: class {} },
+        })
+        const clipboard = new Clipboard(desktop, {})
+        const permission = Object.assign(new EventTarget(), { state: 'granted' })
+        clipboard.observeReadPermission(permission)
+        await clipboard.sendLocalClipboardData({ isEmpty: () => false }, clipboard.localOfferAuthority())
+        if (transmit) f.write()
+        permission.state = 'denied'
+        permission.dispatchEvent(new Event('change'))
+        permission.state = 'granted'
+        permission.dispatchEvent(new Event('change'))
+        f.write()
+        assert.equal(f.written.length, transmit ? 2 : 1, 'withdrawal always goes out')
+        f.paste(local)
+        if (transmit) f.answer(true)
+        f.answer(true)
+        await turn()
+        assert.deepEqual(f.sent, [])
+        f.answer(false)
+        await turn()
+        t.mock.timers.tick(3000)
+        await turn()
+        assert.deepEqual(f.sent, [], 'rejection must retire the timeout')
+        assert.equal(f.provider.isUploadInProgress(), false)
+    })
+}
+
+for (const outcome of ['completed', 'failed', 'expired']) {
+    test(outcome + ' repeat pull releases only its own batch', async t => {
+        const f = connected(t)
+        f.copy('1', local)
+        f.answer(true)
+        const bytes = readFileSync(local)
+        f.pull(0, bytes.length)
+        await turn()
+        f.pull(0, 4)
+        await turn()
+        const repeat = f.provider.uploadState
+        f.copy('2', other)
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+        assert.deepEqual(f.chunks, [bytes, bytes.subarray(0, 4)])
+        if (outcome === 'completed') f.pull(4, bytes.length - 4)
+        if (outcome === 'failed') f.provider.failPendingUpload('interrupted')
+        if (outcome === 'expired') {
+            t.mock.timers.tick(59999)
+            assert.equal(f.provider.isUploadInProgress(), true)
+            t.mock.timers.tick(5001)
+        }
+        await turn()
+        if (outcome === 'completed') assert.deepEqual(Buffer.concat(f.chunks.slice(1)), bytes)
+        assert.equal(f.provider.isUploadInProgress(), false)
+        assert.deepEqual(f.notices, [], 'a repeat pull has no pending local paste')
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+        f.copy('2', other)
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts'])
+        f.copy('3', source)
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts', 'desktop.service.ts'])
+        f.answer(true)
+        f.answer(true)
+        f.pull(0, 4)
+        await turn()
+        const current = f.provider.uploadState
+        f.provider.finishUploadBatch(repeat)
+        assert.ok(f.provider.uploadState === current, 'late completion')
+        f.provider.failPendingUpload('late failure', repeat)
+        assert.ok(f.provider.uploadState === current, 'late failure')
+        f.copy('4', local)
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts', 'desktop.service.ts'])
+        f.pull(4, 124)
+        await turn()
+        assert.deepEqual(Buffer.concat(f.chunks.slice(-2)), readFileSync(source).subarray(0, 128))
+    })
+}
 
 test('only the second acceptance releases the second paste', async t => {
     const f = connected(t)

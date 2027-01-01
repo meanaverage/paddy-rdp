@@ -18,7 +18,7 @@ Incoming clipboard data is independent of local read permission. A remote format
 
 ### Rebuild the IronRDP assets
 
-From the component root, use Node.js 22.23.5 on Apple Silicon and the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
+From the component root, use Node.js 26.8.2 on x86-64 Linux for the backend, factory and Wasm. The unchanged web component was built with Node.js 22.23.5 on Apple Silicon. Use the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
 
 ```sh
 paddy_rdp="$(pwd)"
