@@ -154,8 +154,8 @@ pub(super) struct AcceptedTransport {
 /// A native desktop policy request. The reply can only resolve the receiver owned by
 /// the future that holds this certificate's stream, even across pane or label reuse.
 pub(super) struct CertificateDecision {
-    pub(super) certificate: DesktopCertificate,
-    pub(super) reply: oneshot::Sender<Result<(), String>>,
+    certificate: DesktopCertificate,
+    reply: oneshot::Sender<Result<(), String>>,
 }
 
 impl CertificateDecision {
@@ -317,6 +317,8 @@ fn credssp_public_key(leaf: &rustls::pki_types::CertificateDer<'_>) -> Option<Ve
     };
     Some(bytes.to_vec())
 }
+
+mod native_worker;
 
 #[cfg(test)]
 mod tests;

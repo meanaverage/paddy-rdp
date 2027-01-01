@@ -1307,3 +1307,5 @@ async fn stalled_tls_after_nla_uses_the_native_handshake_deadline() {
     );
     soon(server).await.unwrap();
 }
+
+mod native_worker_tests;

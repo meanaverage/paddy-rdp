@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-      - run: node --test freerdp-wasm/fixture/session.test.mjs
+      - run: node --test freerdp-wasm/fixture/session.test.mjs freerdp-wasm/native-stream-v1/worker.test.mjs
       - run: node scripts/check-rdp-assets.mjs
       - run: node --test scripts/check-rdp-assets.test.mjs
       - run: node --test scripts/ironrdp.test.mjs

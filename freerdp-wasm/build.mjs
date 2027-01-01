@@ -9,10 +9,10 @@ const release = {
     commit: '908ebc6edafb24584d40e267a0eb11b0cb0eaa94',
 }
 const args = process.argv.slice(2)
-const fixtureId = 'credential-deferred-v1'
-const fixture = args[4] === `--${fixtureId}`
+const fixtureId = ['credential-deferred-v1', 'native-stream-v1'].find(id => args[4] === `--${id}`)
+const fixture = fixtureId !== undefined
 if (args.length !== (fixture ? 5 : 4) || args.slice(0, 4).some(arg => !arg || arg.startsWith('--'))) {
-    throw new Error(`Usage: node build.mjs <tabby-rdp-checkout> <emsdk-checkout> <source-archives> <new-build-directory> [--${fixtureId}]`)
+    throw new Error(`Usage: node build.mjs <tabby-rdp-checkout> <emsdk-checkout> <source-archives> <new-build-directory> [--credential-deferred-v1 | --native-stream-v1]`)
 }
 const [upstream, emsdk, archives, requestedBuild] = args.slice(0, 4).map(arg => resolve(arg))
 let build = requestedBuild
@@ -61,7 +61,7 @@ if (hash(cmakeSource) !== nodeBuild.buildSources['native/CMakeLists.txt']) {
 }
 const workerSource = cmakeSource.toString().replace('-sENVIRONMENT=node', '-sENVIRONMENT=worker')
 writeFileSync(cmake, workerSource)
-const fixtureSource = 'native/paddy-credential-deferred-v1.c'
+const fixtureSource = `native/paddy-${fixtureId}.c`
 const recipeEnv = { ...inputEnv, EMSDK: emsdk, EM_CONFIG: join(emsdk, '.emscripten') }
 let fixturePatch
 if (fixture) {

@@ -1,7 +1,8 @@
 const wasmScript = new URL('/tabby-freerdp.js', location.href).href
 const mode = new URL(location.href).search
 const deferred = mode === '?credential-deferred-v1'
-const controlled = mode === '?bounded' || deferred
+const nativeStream = mode === '?native-stream-v1'
+const controlled = mode === '?bounded' || deferred || nativeStream
 
 function reportFailure (error) {
     postMessage({ type: 'error', message: String(error) })
@@ -43,6 +44,9 @@ async function run () {
     if (deferred !== (typeof engine._tabby_fixture_evidence === 'function')) {
         throw new Error('FreeRDP Worker artifact does not match the fixture mode')
     }
+    if (nativeStream !== (typeof engine._paddy_stream_v1_evidence === 'function')) {
+        throw new Error('FreeRDP Worker artifact does not match the native stream mode')
+    }
     const start = controlled ? new Promise(resolve => {
         self.addEventListener('message', function begin ({ data }) {
             if (data?.type !== 'start') return
@@ -56,6 +60,7 @@ async function run () {
         inputAddress: engine._tabby_input_buffer(),
         outputAddress: engine._tabby_output_buffer(),
         ...deferred ? { evidenceAddress: engine._tabby_fixture_evidence() } : {},
+        ...nativeStream ? { evidenceAddress: engine._paddy_stream_v1_evidence() } : {},
         created,
         active: active.size,
     })
