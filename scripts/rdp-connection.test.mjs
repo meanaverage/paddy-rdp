@@ -135,3 +135,66 @@ test('manual clipboard recovery stays bound to the offer shown in Paddy', async 
     assert.equal(copied, 1)
     assert.equal(pendingCopy(), undefined)
 })
+
+test('the first Windows Retina connection includes its scale and still sends the physical layout', async () => {
+    globalThis.customElements = { define() {} }
+    globalThis.HTMLElement = class {}
+    try {
+        const { ConfigBuilder } = await import('../rdp-plugin/vendor/iron-remote-desktop.js')
+        const connect = async (kind, sharpness = 'retina', hyperv, scaleExtension = true) => {
+            const service = Object.create(RemoteDesktopService.prototype)
+            service.screenScale = () => 1
+            service.settingsFor = () => ({ sharpness, clipboard: 'both' })
+            service.foldersFor = () => []
+            service.applyKeyboardMode = service.desktopConnected = () => {}
+            let config
+            const layouts = []
+            const ui = {
+                configBuilder: () => new ConfigBuilder(),
+                async connect(built) { config = built; return { run: async () => ({ reason: () => 'ended' }) } },
+                enableFileTransfer(provider) {
+                    provider.onUploadStarted = provider.onUploadFinished = () => {}
+                },
+                setEnableClipboard() {}, setVisibility() {},
+                resize(...args) { layouts.push(args) },
+            }
+            const pane = {}
+            const spec = { id: 'desk', kind, hyperv: hyperv && 'guest' }
+            const session = {
+                spec, log: [], status() {}, disposed: new Promise(() => {}),
+                proxy: { url: 'ws://localhost', token: 'test' },
+                overlay: Object.assign(new EventTarget(), { getBoundingClientRect: () => ({ width: 1280, height: 720 }) }),
+                host: { replaceChildren(element) {
+                    element.dispatchEvent(new CustomEvent('ready', { detail: { irgUserInteraction: ui } }))
+                } },
+            }
+            service.sessions = new Map([[pane, session]])
+            const rdp = {
+                RdpFileTransferProvider: class { handleFileContentsRequest() {} on() {} },
+                displayControl: () => 'display', vmConnect: () => 'vm',
+                desktopScaleFactor: scaleExtension ? scale => ['scale', scale] : undefined,
+            }
+            const endpoint = { credentials: { username: 'user' }, host: 'desk', port: 3389, hyperv }
+            const outcome = await service.runConnection(pane, {}, spec, session, rdp, endpoint, new AbortController().signal, () => {})
+            assert.deepEqual(outcome, { connected: true, reason: 'ended' })
+            return { size: config.desktopSize, scales: config.extensions.filter(Array.isArray), layouts }
+        }
+        globalThis.window = { devicePixelRatio: 1.5 }
+        globalThis.document = { createElement: () => Object.assign(new EventTarget(), { setAttribute() {} }) }
+        const retina = await connect('windows')
+        assert.deepEqual(retina, {
+            size: { width: 1920, height: 1080 }, scales: [['scale', 150]],
+            layouts: [[1920, 1080, 150, 339, 191]],
+        })
+        assert.deepEqual(await connect('windows', 'retina', undefined, false), { ...retina, scales: [] })
+        assert.deepEqual((await connect('windows', 'retina', 'enhanced')).scales, retina.scales)
+        for (const args of [['windows', 'standard'], ['gnome'], ['xrdp'], ['windows', 'retina', 'basic']]) {
+            assert.deepEqual((await connect(...args)).scales, [], args.join(' '))
+        }
+    } finally {
+        delete globalThis.window
+        delete globalThis.document
+        delete globalThis.customElements
+        delete globalThis.HTMLElement
+    }
+})

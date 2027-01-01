@@ -4492,6 +4492,10 @@ export class RemoteDesktopService {
             // A Hyper-V VM's console: the VM's id goes ahead of everything, and the sign-in (the host's) before the RDP
             // handshake. Its basic console is a picture, keyboard and mouse: no channels for sound, files or resizing.
             const basic = endpoint.hyperv === 'basic'
+            // Windows can choose the session DPI before display control opens.
+            if (!basic && size.scale !== 100 && spec.kind === 'windows' && typeof rdp.desktopScaleFactor === 'function') {
+                config.withExtension(rdp.desktopScaleFactor(size.scale))
+            }
             if (spec.hyperv) {
                 if (typeof rdp.vmConnect !== 'function') {
                     throw new Error('this build of IronRDP has no Hyper-V console support')
@@ -4595,8 +4599,7 @@ export class RemoteDesktopService {
             this.applyKeyboardMode(session)
             session.remoteSize = { width, height, scale: 100 }
             if (!basic && (size.scale !== 100 || spec.kind === 'windows')) {
-                // Retina: the connection starts unscaled; ask for the matching remote scale right away. Windows also
-                // keeps a signed-in session's scale from the last connection: set it either way.
+                // Windows may retain a signed-in session's scale. Send the full layout even at 100%.
                 this.applySize(session, size)
             }
             this.desktopConnected(pane, session, endpoint, { width, height })

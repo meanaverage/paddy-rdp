@@ -1,0 +1,431 @@
+diff --git a/crates/ironrdp-session/src/active_stage.rs b/crates/ironrdp-session/src/active_stage.rs
+index 1fcfa1a0245b914805891cd1e5869db5acb6c80c..a48ac8492fa8614dade80638c6fd846cacdf1105 100644
+--- a/crates/ironrdp-session/src/active_stage.rs
++++ b/crates/ironrdp-session/src/active_stage.rs
+@@ -55,6 +55,7 @@ pub struct ActiveStage {
+     window_support_level: Option<WindowSupportLevel>,
+     graphics_output_needs_full_refresh: bool,
+     damage_regions: Vec<InclusiveRectangle>,
++    pending_resize: Option<DisplayControlMonitorLayout>,
+ }
+
+ /// Builder for [`ActiveStage`].
+@@ -113,6 +114,7 @@ impl ActiveStageBuilder {
+             window_support_level: None,
+             graphics_output_needs_full_refresh: false,
+             damage_regions: Vec::new(),
++            pending_resize: None,
+         }
+     }
+ }
+@@ -289,6 +291,14 @@ impl ActiveStage {
+                     }
+                 }
+
++                // Display Control capabilities arrive over this channel after the web client can already resize.
++                if let Some(layout) = self.pending_resize.take() {
++                    match self.encode_monitor_layout(&layout) {
++                        Some(frame) => stage_outputs.push(ActiveStageOutput::ResponseFrame(frame?)),
++                        None => self.pending_resize = Some(layout),
++                    }
++                }
++
+                 // EGFX data only ever arrives over a DVC, which is X224-carried (or carried by a
+                 // Soft-Sync tunnel, see `process_dvc_tunnel`), so the compositor is drained here
+                 // rather than in the Action::FastPath arm, which runs on every fast-path frame
+@@ -810,6 +820,8 @@ impl ActiveStage {
+     }
+
+     /// Fully encodes a resize request for sending over the Display Control Virtual Channel.
++    /// While the configured channel opens, the latest layout waits for server capabilities.
++    /// [`Self::process`] returns the deferred response frame when those capabilities arrive.
+     ///
+     /// If the Display Control Virtual Channel is not available, not yet connected, or has not
+     /// received its required server capabilities PDU, this method returns `None`.
+@@ -832,6 +844,13 @@ impl ActiveStage {
+         scale_factor: Option<u32>,
+         physical_dims: Option<(u32, u32)>,
+     ) -> Option<SessionResult<Vec<u8>>> {
++        if !self.display_control_ready()? {
++            match DisplayControlMonitorLayout::new_single_primary_monitor(width, height, scale_factor, physical_dims) {
++                Ok(layout) => self.pending_resize = Some(layout),
++                Err(error) => return Some(Err(SessionError::encode(error))),
++            }
++            return None;
++        }
+         let prepared = self.prepare_resize(width, height, scale_factor, physical_dims)?;
+         Some(prepared.and_then(|batch| self.encode_dvc_batch_over_tcp(batch)))
+     }
+diff --git a/crates/ironrdp-testsuite-core/tests/session/active_stage.rs b/crates/ironrdp-testsuite-core/tests/session/active_stage.rs
+index ac99309a614c739a5bfb82c1f2e46bacd93747d8..c2527e9d32e40cb44e8c63f87300f12502885840 100644
+--- a/crates/ironrdp-testsuite-core/tests/session/active_stage.rs
++++ b/crates/ironrdp-testsuite-core/tests/session/active_stage.rs
+@@ -754,3 +754,81 @@ fn concatenated_24_byte_cached_pointer_and_deactivate_all_both_reach_active_stag
+             .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+     );
+ }
++
++#[test]
++fn first_display_caps_send_only_the_latest_resize() {
++    use ironrdp_core::encode_vec;
++    use ironrdp_displaycontrol::client::DisplayControlClient;
++    use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlPdu};
++    use ironrdp_dvc::DrdynvcClient;
++    use ironrdp_dvc::pdu::{CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
++    use ironrdp_pdu::Action;
++    use ironrdp_pdu::mcs::SendDataIndication;
++    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
++    use ironrdp_pdu::x224::X224;
++    use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
++    use ironrdp_svc::StaticChannelSet;
++
++    let mut channels = StaticChannelSet::new();
++    channels.insert(DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(vec![]))));
++    channels.attach_channel_id(core::any::TypeId::of::<DrdynvcClient>(), 1004);
++    let mut stage = ActiveStageBuilder {
++        static_channels: channels,
++        user_channel_id: 1002,
++        io_channel_id: 1003,
++        message_channel_id: None,
++        share_id: 1,
++        compression_type: None,
++        enable_server_pointer: false,
++        pointer_software_rendering: false,
++    }
++    .build();
++    let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
++    let mut receive = |stage: &mut ironrdp_session::ActiveStage, pdu: &DrdynvcServerPdu| {
++        let body = encode_vec(pdu).unwrap();
++        let mut data = encode_vec(&ChannelPduHeader {
++            length: u32::try_from(body.len()).unwrap(),
++            flags: ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
++        })
++        .unwrap();
++        data.extend_from_slice(&body);
++        let frame = encode_vec(&X224(SendDataIndication {
++            initiator_id: 1002,
++            channel_id: 1004,
++            user_data: data.into(),
++        }))
++        .unwrap();
++        stage.process(&mut image, Action::X224, &frame, None).unwrap()
++    };
++
++    assert!(stage.encode_resize(1024, 768, None, None).is_none());
++    assert!(stage.encode_resize(1920, 1080, Some(150), Some((339, 191))).is_none());
++    // An invalid width cannot replace the pending layout.
++    assert!(matches!(stage.encode_resize(198, 600, None, None), Some(Err(_))));
++    let open = DrdynvcServerPdu::Create(CreateRequestPdu::new(
++        7,
++        ironrdp_displaycontrol::CHANNEL_NAME.to_owned(),
++    ));
++    receive(&mut stage, &open);
++    assert_eq!(stage.display_control_ready(), Some(false));
++    let caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
++    let data = DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(7, encode_vec(&caps).unwrap())));
++    let mut layouts = |stage: &mut ironrdp_session::ActiveStage| {
++        receive(stage, &data)
++            .into_iter()
++            .filter_map(|output| match output {
++                ActiveStageOutput::ResponseFrame(frame) if !frame.is_empty() => Some(frame),
++                _ => None,
++            })
++            .collect::<Vec<_>>()
++    };
++    let replies = layouts(&mut stage);
++    let [frame] = replies.as_slice() else {
++        panic!("expected one monitor layout, got {replies:?}");
++    };
++    // MS-RDPEDISP 2.2.2.2.1, from Width to DesktopScaleFactor in the single monitor entry.
++    let fields = [1920u32, 1080, 339, 191, 0, 150].map(u32::to_le_bytes).concat();
++    assert_eq!(&frame[frame.len() - 28..frame.len() - 4], fields);
++    assert!(layouts(&mut stage).is_empty());
++    assert!(stage.encode_resize(1280, 720, Some(100), None).unwrap().is_ok());
++}
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index fe9f8665d9a10838bfc27f68c6b671ab7b959172..eed8b1dd88a71f874b5e3c39aa8d009c3d784e9c 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1045,7 +1045,7 @@ impl Session {
+         Ok(())
+     }
+
+-    fn set_cursor_style(&self, style: CursorStyle) -> Result<(), IronError> {
++    fn set_cursor_style(&self, style: CursorStyle, bitmap_scale: f64) -> Result<(), IronError> {
+         let (kind, data, hotspot_x, hotspot_y) = match style {
+             CursorStyle::Default => ("default", None, None, None),
+             CursorStyle::Hidden => ("hidden", None, None, None),
+@@ -1061,6 +1061,7 @@ impl Session {
+             JsValue::from(data),
+             JsValue::from_f64(hotspot_x.unwrap_or_default().into()),
+             JsValue::from_f64(hotspot_y.unwrap_or_default().into()),
++            JsValue::from_f64(bitmap_scale),
+         ]);
+
+         let _ret = self
+@@ -1345,7 +1346,7 @@ impl iron_remote_desktop::Session for Session {
+                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
+                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                             } else {
+-                                debug!("Resize event ignored");
++                                debug!("Display Control is not ready");
+                                 Vec::new()
+                             }
+                         },
+@@ -1469,10 +1470,10 @@ impl iron_remote_desktop::Session for Session {
+                         draw_buffer.clear();
+                     }
+                     ActiveStageOutput::PointerDefault => {
+-                        self.set_cursor_style(CursorStyle::Default)?;
++                        self.set_cursor_style(CursorStyle::Default, 1.0)?;
+                     }
+                     ActiveStageOutput::PointerHidden => {
+-                        self.set_cursor_style(CursorStyle::Hidden)?;
++                        self.set_cursor_style(CursorStyle::Hidden, 1.0)?;
+                     }
+                     ActiveStageOutput::PointerPosition { .. } => {
+                         // Not applicable for web.
+@@ -1559,11 +1560,17 @@ impl iron_remote_desktop::Session for Session {
+                         let mut style = "data:image/png;base64,".to_owned();
+                         base64::engine::general_purpose::STANDARD.encode_string(png_buffer, &mut style);
+
+-                        self.set_cursor_style(CursorStyle::Url {
+-                            data: style,
+-                            hotspot_x,
+-                            hotspot_y,
+-                        })?;
++                        // Preserve the reduction of the cropped bitmap. A 32px PNG alone cannot tell us this.
++                        let bitmap_scale =
++                            f64::from(png_width.max(png_height)) / f64::from(pointer.width.max(pointer.height));
++                        self.set_cursor_style(
++                            CursorStyle::Url {
++                                data: style,
++                                hotspot_x,
++                                hotspot_y,
++                            },
++                            bitmap_scale,
++                        )?;
+                     }
+                     ActiveStageOutput::MonitorLayout(monitors) => {
+                         debug!(monitor_count = monitors.len(), "Received remote monitor layout");
+diff --git a/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts b/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
+index d3a7d50ef34c1dbec156cf213f93c5b949601a62..6914642cbf13601f28bc4a08867f9741e518d5a0 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/SessionBuilder.ts
+@@ -87,6 +87,7 @@ interface SetCursorStyleCallback {
+         cursorData: string | undefined,
+         hotspotX: number | undefined,
+         hotspotY: number | undefined,
++        bitmapScale?: number,
+     ): void;
+ }
+
+diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+index 4ac2278691904c409a0c9d1426feada667dcf331..a267df6bd4f8aa8c2fe9fe15ef2367db05cc4c99 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+@@ -36,7 +36,7 @@ export interface UserInteraction {
+
+     onClipboardRemoteUpdateCallback(callback: Callback<void>): void;
+
+-    resize(width: number, height: number, scale?: number): void;
++    resize(width: number, height: number, scale?: number, physicalWidth?: number, physicalHeight?: number): void;
+
+     setEnableClipboard(enable: boolean): void;
+     setClipboardAccess(maySend: () => boolean, mayReceive: () => boolean): void;
+diff --git a/web-client/iron-remote-desktop/src/services/PublicAPI.ts b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+index 638545aeab025ea286ed222e61f8ebfcc1475325..fcb0c53afe126b54c7f18179d2eaf1f1fb785f1d 100644
+--- a/web-client/iron-remote-desktop/src/services/PublicAPI.ts
++++ b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+@@ -71,8 +71,8 @@ export class PublicAPI {
+         this.remoteDesktopService.setCursorStyleOverride(style);
+     }
+
+-    private resize(width: number, height: number, scale?: number) {
+-        this.remoteDesktopService.resizeDynamic(width, height, scale);
++    private resize(width: number, height: number, scale?: number, physicalWidth?: number, physicalHeight?: number) {
++        this.remoteDesktopService.resizeDynamic(width, height, scale, physicalWidth, physicalHeight);
+     }
+
+     private setEnableClipboard(enable: boolean) {
+diff --git a/web-client/iron-remote-desktop/src/services/display.test.ts b/web-client/iron-remote-desktop/src/services/display.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad18642687cc89e44c08bddb01790fb844a7801f
+--- /dev/null
++++ b/web-client/iron-remote-desktop/src/services/display.test.ts
+@@ -0,0 +1,79 @@
++import { afterEach, expect, it, vi } from 'vitest';
++import type { RemoteDesktopModule } from '../interfaces/RemoteDesktopModule';
++import type { ClipboardService } from './clipboard.service';
++import { PublicAPI } from './PublicAPI';
++import { RemoteDesktopService } from './remote-desktop.service';
++
++afterEach(() => vi.unstubAllGlobals());
++
++async function connected() {
++    let context: unknown;
++    let cursor!: (...args: unknown[]) => void;
++    const resize = vi.fn();
++    const session = { resize, desktopSize: () => ({ width: 1920, height: 1080 }) };
++    class SessionBuilder {
++        proxyAddress() {}
++        webSocketProtocols() {}
++        destination() {}
++        serverDomain() {}
++        password() {}
++        authToken() {}
++        username() {}
++        renderCanvas() {}
++        setCursorStyleCallbackContext(value: unknown) { context = value; }
++        setCursorStyleCallback(callback: typeof cursor) { cursor = callback; }
++        async connect() { return session; }
++    }
++    const service = new RemoteDesktopService({ SessionBuilder } as unknown as RemoteDesktopModule);
++    const style = {
++        value: '', writes: 0,
++        get cursor() { return this.value; },
++        set cursor(value: string) { this.writes++; this.value = value; },
++    };
++    const canvas = { style };
++    service.setCanvas(canvas as unknown as HTMLCanvasElement);
++    const ui = new PublicAPI(service, {} as ClipboardService).getExposedFunctions();
++    await ui.connect(ui.configBuilder().withDestination('desk').withProxyAddress('ws://host').withAuthToken('test').build());
++    return { ui, canvas, resize, pointer: (...args: unknown[]) => cursor.apply(context, args) };
++}
++
++it('passes the physical monitor dimensions through both resize wrappers', async () => {
++    const { ui, resize } = await connected();
++    ui.resize(1920, 1080, 150, 339, 191);
++    expect(resize).toHaveBeenCalledWith(1920, 1080, 150, 339, 191);
++});
++
++it('distinguishes a native 32px cursor from a reduced one and rescales the current hotspot', async () => {
++    vi.stubGlobal('CSS', { supports: () => true });
++    vi.stubGlobal('devicePixelRatio', 2);
++    const { ui, canvas, pointer } = await connected();
++    const png = 'data:image/png;base64,AA==';
++    ui.resize(1920, 1080, 200);
++    pointer('url', png, 6, 8, 1);
++    expect(canvas.style.cursor).toBe(`image-set(url("${png}") 2x) 3 4, default`);
++    const writes = canvas.style.writes;
++    pointer('url', png, 6, 8, 1);
++    expect(canvas.style.writes).toBe(writes);
++    // The same 16 CSS pixels follow the new display density even at fixed desktop resolution.
++    vi.stubGlobal('devicePixelRatio', 1.5);
++    expect(canvas.style.cursor).toBe(`image-set(url("${png}") 2x) 3 4, default`);
++    pointer('url', png, 6, 8, 32 / 48);
++    expect(canvas.style.cursor).toBe(`image-set(url("${png}") 1.3333x) 5 6, default`);
++    ui.setCursorStyleOverride('wait');
++    pointer('url', png, 6, 8, 32 / 48);
++    expect(canvas.style.cursor).toBe('wait');
++    ui.resize(1920, 1080, 150);
++    expect(canvas.style.cursor).toBe('wait');
++    ui.setCursorStyleOverride(null);
++    expect(canvas.style.cursor).toBe(`url(${png}) 6 8, default`);
++    ui.resize(1920, 1080, 200);
++    expect(canvas.style.cursor).toBe(`image-set(url("${png}") 1.3333x) 5 6, default`);
++    pointer('hidden');
++    ui.resize(1920, 1080, 100);
++    expect(canvas.style.cursor).toBe('none');
++    pointer('url', png, 6, 8, 1);
++    expect(canvas.style.cursor).toBe(`url(${png}) 6 8, default`);
++    vi.stubGlobal('CSS', { supports: () => false });
++    ui.resize(1920, 1080, 200);
++    expect(canvas.style.cursor).toBe(`url(${png}) 6 8, default`);
++});
+diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+index d29332b55cc593e484d1ba715933a88844893f92..e96ae27c010d17cea9861bd311ffd02ff85e062f 100644
+--- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
++++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -37,7 +37,8 @@ export class RemoteDesktopService {
+     private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
+     private fileTransferProvider?: FileTransferProvider;
+     private cursorHasOverride: boolean = false;
+-    private lastCursorStyle: string = 'default';
++    private cursorScale = 1;
++    private cursorStyle = (_scale: number) => 'default';
+     private enableClipboard: boolean = true;
+     private _autoClipboard: boolean = true;
+
+@@ -341,9 +342,13 @@ export class RemoteDesktopService {
+         this.canvas = canvas;
+     }
+
+-    resizeDynamic(width: number, height: number, scale?: number) {
++    resizeDynamic(width: number, height: number, scale?: number, physicalWidth?: number, physicalHeight?: number) {
+         this.dynamicResizeObservable.publish({ width, height });
+-        this.session?.resize(width, height, scale);
++        this.session?.resize(width, height, scale, physicalWidth, physicalHeight);
++        if (scale !== undefined && this.cursorScale !== scale / 100) {
++            this.cursorScale = scale / 100;
++            if (!this.cursorHasOverride) this.applyCursor();
++        }
+     }
+
+     /// Triggered by the browser when local clipboard is updated. Clipboard backend should
+@@ -377,7 +382,7 @@ export class RemoteDesktopService {
+
+     setCursorStyleOverride(style: string | null) {
+         if (style == null) {
+-            this.canvas!.style.cursor = this.lastCursorStyle;
++            this.applyCursor();
+             this.cursorHasOverride = false;
+         } else {
+             this.canvas!.style.cursor = style;
+@@ -478,16 +483,15 @@ export class RemoteDesktopService {
+         data: string | undefined,
+         hotspotX: number | undefined,
+         hotspotY: number | undefined,
++        bitmapScale = 1,
+     ) {
+-        let cssStyle;
+-
+         switch (style) {
+             case 'hidden': {
+-                cssStyle = 'none';
++                this.cursorStyle = () => 'none';
+                 break;
+             }
+             case 'default': {
+-                cssStyle = 'default';
++                this.cursorStyle = () => 'default';
+                 break;
+             }
+             case 'url': {
+@@ -501,11 +505,14 @@ export class RemoteDesktopService {
+                 const image = new Image();
+                 image.src = data;
+
+-                const rounded_hotspot_x = Math.round(hotspotX);
+-                const rounded_hotspot_y = Math.round(hotspotY);
+-
+-                cssStyle = `url(${data}) ${rounded_hotspot_x} ${rounded_hotspot_y}, default`;
+-
++                // CSS handles changes of local display density, even when the remote resolution is fixed.
++                this.cursorStyle = (scale) => {
++                    const density = Number((scale * bitmapScale).toFixed(4));
++                    if (density > 1 && globalThis.CSS?.supports?.('cursor', 'image-set(url("data:,") 2x) 0 0, default')) {
++                        return `image-set(url("${data}") ${density}x) ${Math.round(hotspotX / density)} ${Math.round(hotspotY / density)}, default`;
++                    }
++                    return `url(${data}) ${Math.round(hotspotX)} ${Math.round(hotspotY)}, default`;
++                };
+                 break;
+             }
+             default: {
+@@ -514,11 +521,12 @@ export class RemoteDesktopService {
+             }
+         }
+
+-        this.lastCursorStyle = cssStyle;
++        if (!this.cursorHasOverride) this.applyCursor();
++    }
+
+-        if (!this.cursorHasOverride) {
+-            this.canvas!.style.cursor = cssStyle;
+-        }
++    private applyCursor() {
++        const cursor = this.cursorStyle(this.cursorScale);
++        if (this.canvas && this.canvas.style.cursor !== cursor) this.canvas.style.cursor = cursor;
+     }
+
+     private syncModifier(evt: KeyboardEvent | MouseEvent): void {
