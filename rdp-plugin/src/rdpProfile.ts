@@ -198,6 +198,12 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
      */
     private before!: { id: string, account: string, user: string, via: string, gateway: string }
     private connectionInputs?: { address: HTMLInputElement, gateway: HTMLInputElement }
+    changed?: () => void
+
+    get hasPendingChanges (): boolean {
+        const inputs = this.connectionInputs
+        return !!inputs && (inputs.address.value !== inputs.address.defaultValue || inputs.gateway.value !== inputs.gateway.defaultValue)
+    }
 
     constructor (private element: ElementRef<HTMLElement>, private injector: Injector) { }
 
@@ -206,6 +212,13 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
         const account = () => `${o.username ?? ''}\n${o.domain ?? ''}\n${o.account ?? ''}`
         // No id for a new profile (no address yet): it has nothing saved to take along.
         this.before = { id: o.host ? desktopIdOf(o) : '', account: account(), user: signsInAs(o), via: o.via ?? '', gateway: o.gateway ?? '' }
+        this.rebind()
+    }
+
+    // Keep the opening desktop identity for save, even when the group supplies new defaults.
+    rebind (): void {
+        const previous = this.connectionInputs
+        const o = this.profile.options
         const root = this.element.nativeElement
         // In parts joined with +: package scanners such as Socket report a single string of a thousand or so characters
         // as possibly packed code.
@@ -261,7 +274,11 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
             </div>`
         const field = <T extends HTMLInputElement | HTMLSelectElement = HTMLInputElement>(name: string) => root.querySelector(`[name="${name}"]`) as T
         this.connectionInputs = { address: field('address'), gateway: field('gateway') }
-        field('address').value = o.host ? formatAddress(o.host, o.port || 3389) : ''
+        const staged = (input: HTMLInputElement, initial: string, old?: HTMLInputElement) => {
+            input.defaultValue = initial
+            input.value = old && old.value !== old.defaultValue ? old.value : initial
+        }
+        staged(field('address'), o.host ? formatAddress(o.host, o.port || 3389) : '', previous?.address)
         field<HTMLSelectElement>('kind').value = o.kind === 'gnome' || o.kind === 'xrdp' ? o.kind : 'windows'
         field('username').value = o.username ?? ''
         field('domain').value = o.domain ?? ''
@@ -301,7 +318,7 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
         // The gateway, and its separate account or sign-in prompt.
         const gateway = field('gateway')
         const gatewayAccount = field<HTMLSelectElement>('gatewayAccount')
-        gateway.value = o.gateway ?? ''
+        staged(gateway, o.gateway ?? '', previous?.gateway)
         gatewayAccount.append(new Option('The same as the desktop\'s', ''), new Option('Ask for a gateway account when connecting', ASK_GATEWAY_ACCOUNT),
             ...accounts.map(a => new Option(label(a), a.id)))
         if (o.gatewayAccount && o.gatewayAccount !== ASK_GATEWAY_ACCOUNT && !accounts.some(a => a.id === o.gatewayAccount)) {
@@ -326,6 +343,9 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
 
         const via = field<HTMLSelectElement>('via')
         via.addEventListener('change', () => { o.via = via.value })
+        root.querySelectorAll('input, select').forEach(control => {
+            control.addEventListener(control.tagName === 'SELECT' ? 'change' : 'input', () => this.changed?.())
+        })
         this.injector.get(ProfilesService).getProfiles().then(profiles => {
             const ssh = profiles.filter(p => p.type === 'ssh' && !p.isTemplate && p.id)
             if (o.via && !ssh.some(p => p.id === o.via)) {
