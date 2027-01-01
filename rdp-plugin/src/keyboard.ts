@@ -1,4 +1,5 @@
 import { Injectable, NgZone } from '@angular/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { AppService, HotkeysService } from 'tabby-core'
 import { RemoteDesktopService } from './desktop.service'
 import { DesktopKind } from './desktops'
@@ -100,6 +101,10 @@ export class DesktopKeyboard {
         // On window: after Tabby's hotkey listener (on document, registered once Tabby's config has loaded,
         // which can be after this) and, registered at startup, before IronRDP's (window, per desktop).
         this.zone.runOutsideAngular(() => {
+            // A menu equivalent can take the key without the view ever seeing it.
+            if (process.platform === 'darwin') {
+                void getCurrentWebview().listen('host:command-chord', () => { this.metaAlone = false })
+            }
             for (const type of ['keydown', 'keyup'] as const) {
                 window.addEventListener(type, event => this.startedOn.set(event, this.coveredPane()), true)
                 window.addEventListener(type, event => this.copies.has(event) || this.route(event))
@@ -169,7 +174,7 @@ export class DesktopKeyboard {
         const macShortcuts = process.platform === 'darwin' && this.desktop.settings().macShortcuts
         // Paste with files copied here (Finder, …): offer them first, then paste once the remote has had a moment to
         // take the new clipboard (else it pastes what it had). The whole Ctrl+V goes then, whenever ⌘ is let go.
-        const paste = event.code === 'KeyV' && !event.shiftKey && !event.altKey && (macShortcuts ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+        const paste = event.code === 'KeyV' && !event.shiftKey && !event.altKey && ((macShortcuts && event.metaKey && !event.ctrlKey) || (event.ctrlKey && !event.metaKey))
         if (paste && event.type === 'keydown' && !event.repeat && this.desktop.isBroadcast(pane)) {
             // Typing into all desktops: what's copied here goes to all of them (only this one has it so far).
             this.metaAlone = false
@@ -182,7 +187,6 @@ export class DesktopKeyboard {
             this.metaAlone = false
             event.stopImmediatePropagation()
             event.preventDefault()
-            this.desktop.pasteReady(pane).then(ok => { if (ok) this.send(pane, { label: 'Ctrl+V (files copied here)', codes: ['ControlLeft', 'KeyV'] }) })
             return
         }
         if (macShortcuts && event.metaKey && event.ctrlKey && !MODIFIERS.test(event.code)) {

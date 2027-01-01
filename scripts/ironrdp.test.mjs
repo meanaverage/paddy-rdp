@@ -56,3 +56,74 @@ test('the bundled IronRDP engine initializes independent connection backends', a
         right.runtime.dispose()
     }
 })
+
+test('the bundled provider ignores stale watchdogs and reader callbacks on a reused stream', async t => {
+    const bytes = await readFile(new URL('../rdp-plugin/vendor/ironrdp_web_bg.wasm', import.meta.url))
+    const { Backend, runtime, RdpFileTransferProvider } = await createBackend(await WebAssembly.compile(bytes), 'ERROR')
+    const provider = new RdpFileTransferProvider()
+    const builder = new Backend.SessionBuilder()
+    for (const extension of provider.getBuilderExtensions()) builder.extension(extension).free()
+    builder.free()
+    const readers = [], replies = []
+    const previous = globalThis.FileReader
+    globalThis.FileReader = class {
+        readAsArrayBuffer(blob) { this.blob = blob; readers.push(this) }
+        abort() {}
+        async finish() { this.result = await this.blob.arrayBuffer(); this.onload() }
+    }
+    t.after(() => {
+        provider.dispose()
+        runtime.dispose()
+        if (previous) globalThis.FileReader = previous
+        else delete globalThis.FileReader
+    })
+    t.mock.method(globalThis, 'setTimeout', callback => ({ fire: callback }))
+    t.mock.method(globalThis, 'clearTimeout', () => {})
+    provider.setSession({ invokeExtension: extension => extension.free() })
+    provider.sendSubmitFileContents = (stream, error, data) => replies.push([stream, error, Buffer.from(data).toString()])
+    const offer = text => provider.uploadFiles([new File([text], 'report')]).completion
+    const pull = () => provider.handleFileContentsRequest({ streamId: 4, index: 0, flags: 2, position: 0, size: 3 })
+    const first = offer('old')
+    const ack = provider.pasteAckTimeout
+    pull()
+    const idle = provider.uploadInactivityTimeout, read = provider.uploadState.readerTimeouts.get(4)
+    ack.fire()
+    assert.equal(provider.isUploadInProgress(), true, 'first request disarmed the paste watchdog')
+    const next = offer('new')
+    void next.catch(() => {})
+    await first
+    const current = provider.uploadState
+    ack.fire()
+    assert.ok(provider.uploadState === current, 'old paste watchdog')
+    pull()
+    idle.fire()
+    assert.ok(provider.uploadState === current, 'old inactivity watchdog')
+    const reset = provider.uploadInactivityTimeout
+    provider.acknowledgePaste()
+    reset.fire()
+    assert.ok(provider.uploadState === current, 'reset inactivity watchdog')
+    await readers[0].finish()
+    readers[0].onerror()
+    read.fire()
+    assert.deepEqual(replies, [], 'old readers must not answer the reused stream')
+    assert.equal(provider.uploadState, current)
+    await readers[1].finish()
+    await next
+    assert.deepEqual(replies, [[4, false, 'new']])
+
+    // Progress listeners can replace the batch before the final completion callback.
+    const completions = []
+    let replacement
+    const replace = () => { replacement = offer('end') }
+    provider.on('upload-complete', file => completions.push(file.name))
+    provider.on('upload-progress', replace)
+    pull()
+    await readers[2].finish()
+    assert.deepEqual(completions, [], 'retired progress cannot complete the replacement')
+    provider.off('upload-progress', replace)
+    pull()
+    await readers[3].finish()
+    await replacement
+    assert.deepEqual(completions, ['report'])
+    assert.deepEqual(replies.at(-1), [4, false, 'end'])
+})

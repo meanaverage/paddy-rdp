@@ -1,0 +1,15 @@
+diff --git a/vendor/iron-remote-desktop.js b/vendor/iron-remote-desktop.js
+index 6cb032c..ee57ac3 100644
+--- a/vendor/iron-remote-desktop.js
++++ b/vendor/iron-remote-desktop.js
+@@ -3654,7 +3654,9 @@ class Fs {
+ var W = /* @__PURE__ */ ((t) => (t[t.Full = 0] = "Full", t[t.TextOnly = 1] = "TextOnly", t[t.TextOnlyServerOnly = 2] = "TextOnlyServerOnly", t[t.None = 3] = "None", t))(W || {}), sr = /* @__PURE__ */ ((t) => (t[t.General = 0] = "General", t[t.WrongPassword = 1] = "WrongPassword", t[t.LogonFailure = 2] = "LogonFailure", t[t.AccessDenied = 3] = "AccessDenied", t[t.RDCleanPath = 4] = "RDCleanPath", t[t.ProxyConnect = 5] = "ProxyConnect", t[t.NegotiationFailure = 6] = "NegotiationFailure", t))(sr || {});
+ const Ns = 100, bt = "application/x-ironrdp-remote-clipboard", rt = "web " + bt;
+ async function Wt() {
+-  const [t] = await navigator.clipboard.read();
++  const items = await navigator.clipboard.read();
++  if (items.hasFiles) return null;
++  const [t] = items;
+   if (!t) return { contents: {} };
+   if (t.types.includes(rt)) {
+     const i = await t.getType(rt);
