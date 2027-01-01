@@ -16,6 +16,7 @@ const requiredIronRDPFiles = [
     'ironrdp/native-clipboard.patch',
     'ironrdp/permission-and-recovery.patch',
     'ironrdp/guarded-clipboard.patch',
+    'ironrdp/file-presence.patch',
 ]
 const remaining = new Set(requiredIronRDPFiles)
 let checked = 0
