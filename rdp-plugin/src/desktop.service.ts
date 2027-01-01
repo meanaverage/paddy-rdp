@@ -3429,15 +3429,25 @@ export class RemoteDesktopService {
         return answered
     }
 
-    /** Resolves when the pane's desktop has taken in the files just offered to it, so a paste then gets them. */
-    pasteReady (pane: DesktopPane): Promise<boolean> {
-        return this.sessions.get(pane)?.files?.offerAnswered() ?? Promise.resolve(true)
-    }
-
-    /** ⌘V on the pane's desktop: offers files copied here for it (see FileTransfer.pasteClipboardFiles). */
+    /** Keep a delayed keyboard paste on the desktop that owned the key press. */
     pasteClipboardFiles (pane: DesktopPane): boolean {
         const session = this.sessions.get(pane)
-        return !!session?.files && this.isConnected(pane) && !session.viewOnly && session.files.pasteClipboardFiles()
+        if (!session?.files || !this.isConnected(pane) || session.viewOnly) { return false }
+        const { files, ui } = session
+        const focused = document.activeElement
+        if (!files.pasteClipboardFiles()) { return false }
+        files.pasteWhenReady(() => {
+            if (this.sessions.get(pane) !== session || session.ui !== ui || session.files !== files ||
+                session.state !== 'connected' || session.viewOnly || !session.visible || desktopPaneOf(this.app.activeTab) !== pane ||
+                !document.hasFocus() || document.activeElement !== focused || focused?.tagName !== 'IRON-REMOTE-DESKTOP' ||
+                !session.overlay.contains(focused) || !this.clipboardWaysOf(session).toRemote) { return }
+            try {
+                ui.ctrlV()
+            } catch (e: any) {
+                session.log.push(`keys: file paste failed: ${e?.message ?? e}`)
+            }
+        })
+        return true
     }
 
     /** Status log of the pane's desktop session (for tests and troubleshooting). */

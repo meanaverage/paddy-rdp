@@ -455,6 +455,11 @@ export class FileTransfer {
     private pendingPaste: { key: string, automatic: boolean } | null = null
     /** Resolves when the remote has taken in the files last offered (its Format List Response): true if it accepted them. */
     private offerTaken: Promise<boolean> | null = null
+    private cancelAnswer?: () => void
+    private nextClipboardAnswer?: (ok: boolean) => void
+    private clipboardReply?: (ok: boolean) => void
+    private deferredCopy?: () => void
+    private pulling = false
     /**
      * Whether the last ⌘V was taken with nothing offered for it (see pasteClipboardFiles), the remote not even asked:
      * offerAnswered's false then isn't the remote's.
@@ -489,6 +494,7 @@ export class FileTransfer {
      */
     constructor (rdp: any, private overlay: HTMLElement, private log: (msg: string) => void, private ways: () => ClipboardWays, private flow?: ServerFlow) {
         this.provider = new rdp.RdpFileTransferProvider({ storageBackend: new DiskStorage() })
+        this.trackAnnouncements()
         // The remote can ask again, later, for files offered from here: their contents go only while this computer's
         // clipboard goes there. The provider's extensions call the method on it, so this one takes its place.
         this.serve = this.provider.handleFileContentsRequest.bind(this.provider)
@@ -562,6 +568,68 @@ export class FileTransfer {
         }, true)
     }
 
+    // Format List Responses have no identifier. Count every announcement on this connection,
+    // including text, pictures and empty withdrawals. Only the newest can still own a paste.
+    private trackAnnouncements (): void {
+        const provider = this.provider
+        if (!provider.setSession) { return }
+        let sent = 0, answered = 0, file = 0
+        const attach = provider.setSession.bind(provider)
+        provider.setSession = (session: any) => {
+            attach(session)
+            for (const method of ['offerClipboard', 'onClipboardPaste']) {
+                const send = session[method]?.bind(session)
+                if (!send) { continue }
+                session[method] = (...args: unknown[]) => {
+                    const result = send(...args)
+                    sent++
+                    this.retireOffer()
+                    this.clipboardReply = this.nextClipboardAnswer
+                    this.nextClipboardAnswer = undefined
+                    return result
+                }
+            }
+        }
+        const announce = provider.sendInitiateFileCopy.bind(provider)
+        provider.sendInitiateFileCopy = (entries: unknown[]) => {
+            announce(entries)
+            file = ++sent
+        }
+        const respond = provider.handleFormatListResponse.bind(provider)
+        provider.handleFormatListResponse = (ok: boolean) => {
+            if (answered === sent) { return }
+            answered++
+            if (answered !== sent) { return }
+            if (answered === file) { respond(ok) }
+            else { this.clipboardReply?.(ok) }
+        }
+        // A re-paste from retained files has no completion promise of its own.
+        const finish = provider.finishUploadBatch.bind(provider)
+        provider.finishUploadBatch = (batch: any) => {
+            finish(batch)
+            if (batch.isRePaste) { this.pullEnded() }
+        }
+    }
+
+    private retireOffer (): void {
+        this.endAnswer()
+        this.clipboardReply?.(false)
+        this.deferredCopy = undefined
+    }
+
+    private endAnswer (): void {
+        this.cancelAnswer?.()
+        this.offerTaken = null
+        this.pendingPaste = null
+    }
+
+    private pullEnded (): void {
+        this.pulling = false
+        const publish = this.deferredCopy
+        this.deferredCopy = undefined
+        publish?.()
+    }
+
     /**
      * Whether files may go to the remote now, that is, whether this computer's clipboard does; when not, says so over
      * the desktop.
@@ -585,7 +653,8 @@ export class FileTransfer {
      * until it reconnects.
      */
     revoke (): void {
-        this.pendingPaste = null
+        this.retireOffer()
+        this.nextClipboardAnswer?.(false)
         this.policy.run<ContentsRequest[]>('drain_waiting').forEach(request => this.refuse(request))
         try {
             if (this.provider.isUploadInProgress?.()) {
@@ -622,6 +691,7 @@ export class FileTransfer {
         // The remote is pulling the files: the provider is told so first, as its own handler does, whether this
         // request is answered at once, waits its turn or is refused. Its watchdogs fail a paste once the remote has
         // asked it for nothing for a minute, and a request waiting its turn here (see next) hasn't reached it.
+        this.pulling = !!(this.provider.isUploadInProgress?.() || this.provider.retainedFiles)
         this.provider.acknowledgePaste?.()
         // Rust expires abandoned provider reads; pending disk I/O remains charged until it settles.
         this.expire()
@@ -810,12 +880,16 @@ export class FileTransfer {
         const note = leftOutNote(leftOut, cut)
         try {
             // The remote answers the new clipboard before it can paste it; a paste sent sooner gets what it had.
+            this.retireOffer()
+            this.pulling = false
             this.nothingOffered = false
             this.offerTaken = new Promise<boolean>(resolve => {
                 const answered = (ok: boolean) => {
                     this.provider.off('format-list-response', answered)
+                    this.cancelAnswer = undefined
                     resolve(!!ok)
                 }
+                this.cancelAnswer = () => answered(false)
                 this.provider.on('format-list-response', answered)
             })
             // The new offer takes the last one's place, and its reads with it: requests still waiting were for those,
@@ -838,20 +912,40 @@ export class FileTransfer {
             this.policy.run<ContentsRequest[]>('drain_waiting').forEach(request => this.fail(request.streamId))
             this.unanswered = false
             const upload = this.provider.uploadFiles(entries)
+            const settled = () => {
+                if (this.sent !== entries) { return }
+                this.endAnswer()
+                this.pullEnded()
+            }
             this.log(`files: offered ${count} to the remote${pasting ? ' (copied here, pasted there)' : ''}`)
             // A passive offer may be replaced without a paste. The provider resolves the
             // replaced upload too, so neither starting nor finishing it proves a paste.
-            if (pasting === 'monitor') { return upload.completion.catch((error: Error) => this.log(`files: upload: ${error.message}`)) }
+            if (pasting === 'monitor') {
+                return upload.completion.catch((error: Error) => this.log(`files: upload: ${error.message}`)).finally(settled)
+            }
             this.toast(pasting ? `Pasting ${plural(count, 'file')}…${note}` : `${plural(count, 'file')} ready: paste on the remote desktop (⌘V) to copy ${count === 1 ? 'it' : 'them'} there`, [], 0)
             return upload.completion.then(
-                () => { this.log('files: pasted on the remote'); this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`) },
+                () => {
+                    if (this.sent !== entries) { return }
+                    this.log('files: pasted on the remote')
+                    this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`)
+                },
                 (e: any) => { this.log(`files: upload: ${e?.message ?? e}`); this.toast(`Copying to the remote desktop failed: ${e?.message ?? e}`) },
-            )
+            ).finally(settled)
         } catch (e: any) {
+            this.retireOffer()
             this.log(`files: not offered: ${e?.message ?? e}`)
             this.toast(`Couldn't offer the files: ${e?.message ?? e}`)
             return null
         }
+    }
+
+    /** Keep the same offer through the last turn before the keyboard dispatch. */
+    pasteWhenReady (paste: () => void): void {
+        const offer = this.offerTaken
+        this.offerAnswered().then(ok => {
+            if (ok && this.offerTaken === offer) { paste() }
+        })
     }
 
     /**
@@ -860,7 +954,14 @@ export class FileTransfer {
      */
     offerAnswered (timeoutMs = 3000): Promise<boolean> {
         const taken = this.offerTaken
-        return taken ? Promise.race([taken, new Promise<boolean>(resolve => setTimeout(() => resolve(true), timeoutMs))]) : Promise.resolve(true)
+        if (!taken) { return Promise.resolve(false) }
+        return new Promise<boolean>(resolve => {
+            const timer = setTimeout(() => resolve(this.offerTaken === taken), timeoutMs)
+            taken.then(ok => {
+                clearTimeout(timer)
+                resolve(ok && this.offerTaken === taken)
+            })
+        })
     }
 
     /**
@@ -868,14 +969,16 @@ export class FileTransfer {
      * and after `timeoutMs` without one (paste anyway). Call it before sending the clipboard.
      */
     clipboardAnswered (timeoutMs = 3000): Promise<boolean> {
+        this.nextClipboardAnswer?.(false)
         return new Promise<boolean>(resolve => {
             const answered = (ok: boolean) => {
                 clearTimeout(timer)
-                this.provider.off('format-list-response', answered)
-                resolve(!!ok)
+                if (this.nextClipboardAnswer === answered) { this.nextClipboardAnswer = undefined }
+                if (this.clipboardReply === answered) { this.clipboardReply = undefined }
+                resolve(ok)
             }
             const timer = setTimeout(() => answered(true), timeoutMs)
-            this.provider.on('format-list-response', answered)
+            this.nextClipboardAnswer = answered
         })
     }
 
@@ -886,9 +989,15 @@ export class FileTransfer {
     }, owner: Element, current: () => boolean): void {
         let last: string | undefined
         clipboard.watchFiles?.(owner, (change, paths) => {
-            if (change === last || !current()) { return }
+            if (change === last || !current() || !this.ways().toRemote) { return }
             last = change
-            this.pasteClipboardFiles(paths)
+            if (this.pulling) {
+                this.deferredCopy = () => {
+                    if (current()) { this.pasteClipboardFiles(paths) }
+                }
+            } else {
+                this.pasteClipboardFiles(paths)
+            }
         })
     }
 
@@ -925,6 +1034,7 @@ export class FileTransfer {
             // Taken, with nothing to paste, as when nothing can go (below): the keys would paste what the remote had.
             this.log(`files: not sent: ${e?.message ?? e}`)
             this.toast(`Couldn't read the copied files: ${e?.message ?? e}`)
+            this.retireOffer()
             this.offerTaken = Promise.resolve(false)
             this.nothingOffered = true
             return true
@@ -941,6 +1051,7 @@ export class FileTransfer {
         if (!found.entries.some(e => !e.isDirectory)) {
             this.log('files: nothing to send')
             this.toast(`Nothing to send${leftOutNote(found.leftOut, found.cut)}`)
+            this.retireOffer()
             this.offerTaken = Promise.resolve(false)
             this.nothingOffered = true
             return true
@@ -958,7 +1069,6 @@ export class FileTransfer {
                 if (ok && this.pendingPaste === pending) { this.provider.clearPasteAckWatchdog() }
             })
         }
-        done.finally(() => { if (this.pendingPaste === pending) this.pendingPaste = null })
         return true
     }
 
@@ -1062,6 +1172,8 @@ export class FileTransfer {
 
     dispose (): void {
         this.disposed = true
+        this.retireOffer()
+        this.nextClipboardAnswer?.(false)
         this.policy.dispose().forEach(bytes => this.flow?.refund(bytes))
         this.stopListening.splice(0).forEach(stop => stop())
         this.overlay.classList.remove('trd-drop-target', 'trd-drop-refused')

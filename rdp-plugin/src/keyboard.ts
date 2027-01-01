@@ -187,7 +187,6 @@ export class DesktopKeyboard {
             this.metaAlone = false
             event.stopImmediatePropagation()
             event.preventDefault()
-            this.desktop.pasteReady(pane).then(ok => { if (ok) this.send(pane, { label: 'Ctrl+V (files copied here)', codes: ['ControlLeft', 'KeyV'] }) })
             return
         }
         if (macShortcuts && event.metaKey && event.ctrlKey && !MODIFIERS.test(event.code)) {

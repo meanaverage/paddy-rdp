@@ -30,6 +30,7 @@ cp "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch" ironrdp/patches/0100-p
 cp "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch" ironrdp/patches/0101-paddy-permission-and-recovery.patch
 cp "$paddy_rdp/rdp-plugin/ironrdp/guarded-clipboard.patch" ironrdp/patches/0102-paddy-guarded-clipboard.patch
 sh scripts/build-ironrdp.sh
+git apply "$paddy_rdp/rdp-plugin/ironrdp/file-presence.patch"
 for file in iron-remote-desktop.js iron-remote-desktop-rdp.js ironrdp-factory.js ironrdp_web_bg.wasm; do
     cmp "vendor/$file" "$paddy_rdp/rdp-plugin/vendor/$file" || exit
 done

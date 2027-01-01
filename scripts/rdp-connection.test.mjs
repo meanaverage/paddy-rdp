@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { RdpFileTransferProvider } from '../rdp-plugin/vendor/iron-remote-desktop-rdp.js'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -11,6 +12,17 @@ const source = fileURLToPath(new URL('../rdp-plugin/src/desktop.service.ts', imp
 const clipboardSource = fileURLToPath(new URL('../rdp-plugin/src/clipboard.ts', import.meta.url))
 
 const fake = {
+    electron: 'export const clipboard = { filePaths: () => globalThis.copiedPaths }',
+    './transferPolicy': `export class TransferPolicy {
+        run(op, fields) {
+            if (['expire', 'drop_reading', 'drain_waiting'].includes(op)) return []
+            if (op === 'admit') return 'read'
+            if (op === 'serve') return fields.request.streamId
+            if (op === 'answered') return { streamId: fields.number }
+            return null
+        }
+        dispose() { return [] }
+    }`,
     '@tauri-apps/api/webview': 'export const getCurrentWebview = () => globalThis.testView',
     '@angular/core': 'export const Injectable = () => type => type, Component = Injectable, NgZone = class {}, ChangeDetectionStrategy = {}, ViewEncapsulation = {}',
     '@tauri-apps/api/core': 'export const invoke = () => { throw Error("Unexpected native call") }, Channel = class {}',
@@ -35,10 +47,10 @@ const result = await build({
     },
     define: { 'process.platform': '"darwin"' },
     bundle: true, platform: 'node', format: 'esm', write: false,
-    external: ['electron', '@electron/remote', 'tabby-terminal/package.json'], loader: { '.py': 'text' },
+    external: ['@electron/remote', 'tabby-terminal/package.json'], loader: { '.py': 'text' },
     logLevel: 'silent', tsconfigRaw: { compilerOptions: { experimentalDecorators: true } },
     plugins: [{ name: 'host-edges', setup(build) {
-        build.onResolve({ filter: /^(?:@angular|@tauri-apps|tabby-|rxjs$|semver$)/ }, args =>
+        build.onResolve({ filter: /^(?:electron$|\.\/transferPolicy$|@angular|@tauri-apps|tabby-|rxjs$|semver$)/ }, args =>
             Object.hasOwn(fake, args.path) ? { path: args.path, namespace: 'host-edge' } : undefined)
         build.onLoad({ filter: /.*/, namespace: 'host-edge' }, args => ({ contents: fake[args.path] }))
         build.onResolve({ filter: /^\.\/desktopPolicy$/ }, args =>
@@ -234,23 +246,335 @@ test('a focused clipboard revision offers files once and leaves monitoring ready
     assert.equal(notices.at(-1), 'Nothing to send')
 })
 
-test('both paste chords wait for copied files on macOS and leave Control-Command to Super', async () => {
-    const sent = [], pane = {}
-    const ready = Promise.withResolvers()
-    const keyboard = new DesktopKeyboard({}, {}, {
-        isViewOnly: () => false, settings: () => ({ macShortcuts: true }),
-        isBroadcast: () => false, pasteClipboardFiles: () => true, pasteReady: () => ready.promise,
-    }, {})
-    keyboard.send = (target, combo) => { assert.equal(target, pane); sent.push(combo.codes) }
-    keyboard.forward = () => {}
-    const press = (ctrlKey, metaKey) => keyboard.routeFor(pane, {
-        code: 'KeyV', type: 'keydown', ctrlKey, metaKey, stopImmediatePropagation() {}, preventDefault() {},
+test('both paste chords wait for copied files on macOS and leave Control-Command to Super', async t => {
+    const f = connected(t)
+    f.paste(local)
+    f.paste(local, false, true)
+    f.paste(local, true, true)
+    assert.deepEqual(f.sent, [])
+    f.answer(true)
+    await turn()
+    assert.deepEqual(f.sent, ['A', 'A'])
+})
+
+const turn = () => new Promise(resolve => setImmediate(resolve))
+const local = fileURLToPath(import.meta.url)
+const other = clipboardSource
+
+function connected(t) {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const sent = [], notices = [], announcements = [], chunks = []
+    const pane = {}, element = { tagName: 'IRON-REMOTE-DESKTOP' }
+    const overlay = Object.assign(new EventTarget(), { contains: el => el === element, classList: { remove() {} } })
+    const session = {
+        state: 'connected', visible: true, overlay, ui: { ctrlV: () => sent.push('A') },
+        focusDesktop() {}, log: [], allowed: true,
+    }
+    class Provider extends RdpFileTransferProvider {
+        sendInitiateFileCopy(entries) { announcements.push(entries[0].name) }
+    }
+    const files = session.files = new FileTransfer({ RdpFileTransferProvider: Provider }, overlay, () => {}, () => ({ toRemote: session.allowed }))
+    files.toast = message => notices.push(message)
+    const provider = files.provider
+    const transport = { offerClipboard() {}, onClipboardPaste() {}, invokeExtension() {} }
+    provider.setSession(transport)
+    files.submit = (_, error, data) => { assert.equal(error, false); chunks.push(Buffer.from(data)) }
+    let observe, current = true
+    files.watchClipboard({ watchFiles: (_, callback) => { observe = callback } }, element, () => current)
+    const service = Object.assign(Object.create(RemoteDesktopService.prototype), {
+        app: { activeTab: pane }, sessions: new Map([[pane, session]]),
+        isViewOnly: () => false, isBroadcast: () => false, settings: () => ({ macShortcuts: true }),
+        clipboardWaysOf: target => ({ toRemote: target.allowed }), behindMaximized: () => false,
+        broadcastKey: () => {}, logOf: () => [],
     })
-    press(true, false)
-    press(false, true)
-    press(true, true)
-    assert.deepEqual(sent, [])
-    ready.resolve(true)
-    await ready.promise
-    assert.deepEqual(sent, [['ControlLeft', 'KeyV'], ['ControlLeft', 'KeyV']])
+    const keyboard = new DesktopKeyboard(service.app, {}, service, {})
+    keyboard.forward = () => {}
+    globalThis.document = { activeElement: element, hasFocus: () => true }
+    globalThis.window = new EventTarget()
+    globalThis.KeyboardEvent = class extends Event {
+        constructor(type, init) { super(type); this.code = init.code }
+    }
+    window.addEventListener('keydown', event => {
+        if (event.code === 'KeyV') sent.push(service.sessions.get(pane) === session ? 'A' : 'B')
+    })
+    globalThis.FileReader = class {
+        async readAsArrayBuffer(blob) { this.result = await blob.arrayBuffer(); this.onload() }
+        abort() {}
+    }
+    t.after(() => {
+        files.dispose()
+        for (const key of ['document', 'window', 'KeyboardEvent', 'FileReader', 'copiedPaths']) delete globalThis[key]
+    })
+    return {
+        files, session, service, provider, transport, announcements, notices, sent, chunks,
+        replace: () => service.sessions.set(pane, { ...session, ui: { ctrlV: () => sent.push('B') } }),
+        leave: () => { current = false },
+        copy: (revision, file) => observe(revision, [file]),
+        answer: ok => provider.handleFormatListResponse(ok),
+        pull: (position, size) => provider.handleFileContentsRequest({ streamId: 7, index: 0, flags: 2, position, size }),
+        paste(file, ctrlKey = true, metaKey = false) {
+            globalThis.copiedPaths = [file]
+            keyboard.routeFor(pane, { code: 'KeyV', type: 'keydown', ctrlKey, metaKey, preventDefault() {}, stopImmediatePropagation() {} })
+        },
+    }
+}
+
+test('a partial pull finishes before only the latest eligible copy is advertised', async t => {
+    const f = connected(t)
+    f.paste(local)
+    f.answer(true)
+    f.pull(0, 4)
+    await turn()
+    const bytes = readFileSync(local)
+    assert.deepEqual(f.chunks, [bytes.subarray(0, 4)])
+    f.copy('2', source)
+    f.copy('3', other)
+    f.session.allowed = false
+    f.copy('4', source)
+    f.session.allowed = true
+    await turn()
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+    assert.equal(f.notices.some(text => text.startsWith('Copied')), false)
+    f.pull(4, bytes.length - 4)
+    await turn()
+    assert.deepEqual(Buffer.concat(f.chunks), bytes)
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts'])
+    assert.equal(f.notices.filter(text => text.startsWith('Copied')).length, 1)
+})
+
+test('explicit replacement never reports a cancelled upload as copied', async t => {
+    const f = connected(t)
+    f.paste(local)
+    f.pull(0, 4)
+    await turn()
+    f.paste(other)
+    await turn()
+    assert.equal(f.announcements.length, 2)
+    assert.equal(f.notices.some(text => text.startsWith('Copied')), false)
+})
+
+for (const reason of ['connection', 'permission']) {
+    test('deferred file advertising rechecks ' + reason, async t => {
+        const f = connected(t)
+        f.copy('1', local)
+        f.answer(true)
+        await turn()
+        f.pull(0, 4)
+        f.copy('2', other)
+        if (reason === 'connection') f.leave()
+        else f.session.allowed = false
+        f.provider.failPendingUpload('interrupted')
+        await turn()
+        assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+    })
+}
+
+test('delayed file and rich replies cannot accept or reject the next file offer', async t => {
+    const f = connected(t)
+    f.copy('1', local)
+    const old = []
+    f.files.offerAnswered().then(ok => old.push(ok))
+    f.transport.offerClipboard({}, () => true)
+    f.transport.onClipboardPaste({})
+    f.copy('2', other)
+    f.paste(other)
+    for (const reply of [true, false, true]) {
+        f.answer(reply)
+        await turn()
+        assert.deepEqual(f.sent, [])
+        assert.equal(f.provider.isUploadInProgress(), true)
+        assert.notEqual(f.provider.pasteAckTimeout, undefined)
+    }
+    assert.deepEqual(old, [false])
+    f.answer(false)
+    await turn()
+    assert.deepEqual(f.sent, [])
+    assert.equal(f.provider.isUploadInProgress(), false)
+})
+
+for (const change of ['none', 'accepted', 'replacement', 'UI', 'offer', 'revocation', 'permission', 'focus', 'window', 'view only', 'disconnect', 'dispose', 'hidden', 'pane', 'files', 'overlay', 'element', 'failed']) {
+    test('queued file paste checks ' + change + ' before dispatch', async t => {
+        const f = connected(t)
+        f.paste(local)
+        assert.deepEqual(f.sent, [])
+        switch (change) {
+            case 'accepted': f.answer(true); break
+            case 'replacement': f.replace(); break
+            case 'UI': f.session.ui = { ctrlV: () => f.sent.push('B') }; break
+            case 'offer': f.copy('2', other); break
+            case 'revocation':
+                f.answer(true)
+                f.files.revoke()
+                break
+            case 'permission': f.session.allowed = false; break
+            case 'focus': document.activeElement = { tagName: 'IRON-REMOTE-DESKTOP' }; break
+            case 'window': document.hasFocus = () => false; break
+            case 'view only': f.session.viewOnly = true; break
+            case 'disconnect': f.session.state = 'closed'; break
+            case 'dispose': f.files.dispose(); break
+            case 'hidden': f.session.visible = false; break
+            case 'pane': f.service.app.activeTab = {}; break
+            case 'files': f.session.files = {}; break
+            case 'overlay': f.session.overlay.contains = () => false; break
+            case 'element': document.activeElement.tagName = 'INPUT'; break
+            case 'failed': f.provider.failPendingUpload('cancelled'); break
+        }
+        await turn()
+        assert.deepEqual(f.sent, change === 'accepted' ? ['A'] : [])
+        t.mock.timers.tick(3000)
+        await turn()
+        assert.deepEqual(f.sent, ['none', 'accepted'].includes(change) ? ['A'] : [])
+    })
+}
+
+test('a retained file can finish a second pull before the deferred offer', async t => {
+    const f = connected(t)
+    f.copy('1', local)
+    f.answer(true)
+    const length = readFileSync(local).length
+    f.pull(0, length)
+    await turn()
+    f.pull(0, 4)
+    await turn()
+    f.copy('2', other)
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+    f.pull(4, length - 4)
+    await turn()
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs', 'clipboard.ts'])
+})
+
+test('only the second acceptance releases the second paste', async t => {
+    const f = connected(t)
+    f.answer(true)
+    f.paste(local)
+    f.copy('2', other)
+    f.paste(other)
+    f.answer(true)
+    await turn()
+    assert.deepEqual(f.sent, [])
+    f.answer(true)
+    await turn()
+    assert.deepEqual(f.sent, ['A'])
+    assert.equal(f.provider.pasteAckTimeout, undefined)
+})
+
+test('a rich announcement cancels a queued paste and gets its own reply', async t => {
+    const f = connected(t)
+    f.paste(local)
+    const replies = []
+    f.files.clipboardAnswered().then(ok => replies.push(ok))
+    f.transport.offerClipboard({}, () => true)
+    f.answer(true)
+    await turn()
+    assert.deepEqual(replies, [])
+    f.answer(false)
+    await turn()
+    assert.deepEqual(replies, [false])
+    t.mock.timers.tick(3000)
+    await turn()
+    assert.deepEqual(f.sent, [])
+})
+
+test('replacement after acceptance but before dispatch retires the paste', async t => {
+    const f = connected(t)
+    f.paste(local)
+    f.answer(true)
+    await Promise.resolve()
+    f.copy('2', other)
+    await turn()
+    assert.deepEqual(f.sent, [])
+})
+
+test('a newer clipboard announcement retires the preceding rich waiter', async t => {
+    const f = connected(t)
+    const replies = []
+    f.files.clipboardAnswered().then(ok => replies.push(['first', ok]))
+    f.transport.offerClipboard({}, () => true)
+    f.files.clipboardAnswered().then(ok => replies.push(['second', ok]))
+    f.transport.offerClipboard({}, () => true)
+    f.answer(false)
+    await turn()
+    assert.deepEqual(replies, [['first', false]])
+    f.answer(true)
+    await turn()
+    assert.deepEqual(replies, [['first', false], ['second', true]])
+})
+
+test('an accepted offer cannot survive replacement in the same turn', async t => {
+    const f = connected(t)
+    f.copy('1', local)
+    const replies = []
+    f.files.offerAnswered().then(ok => replies.push(ok))
+    f.answer(true)
+    f.copy('2', other)
+    await turn()
+    assert.deepEqual(replies, [false])
+})
+
+test('an outstanding reader is retained during a passive copy', async t => {
+    const f = connected(t)
+    const gate = Promise.withResolvers()
+    let aborted = false
+    globalThis.FileReader = class {
+        async readAsArrayBuffer(blob) {
+            await gate.promise
+            this.result = await blob.arrayBuffer()
+            this.onload()
+        }
+        abort() { aborted = true }
+    }
+    f.paste(local)
+    f.pull(0, 4)
+    f.copy('2', other)
+    assert.equal(aborted, false)
+    assert.deepEqual(f.chunks, [])
+    gate.resolve()
+    await turn()
+    assert.deepEqual(f.chunks, [readFileSync(local).subarray(0, 4)])
+})
+
+test('unannounced clipboard waits expire on replacement, revocation and disposal', async t => {
+    const f = connected(t)
+    const answers = []
+    const wait = () => f.files.clipboardAnswered().then(ok => answers.push(ok))
+    wait()
+    wait()
+    f.files.revoke()
+    await turn()
+    assert.deepEqual(answers, [false, false])
+    wait()
+    f.files.dispose()
+    t.mock.timers.tick(3000)
+    await turn()
+    assert.deepEqual(answers, [false, false, false])
+})
+
+test('the timeout checks the identity before reporting acceptance', async t => {
+    const f = connected(t)
+    assert.equal(await f.files.offerAnswered(), false)
+    f.copy('1', local)
+    const answer = f.files.offerAnswered()
+    f.copy('2', other)
+    t.mock.timers.tick(3000)
+    assert.equal(await answer, false)
+})
+
+test('a queued copy is dropped if a newer text offer arrives during the pull', async t => {
+    const f = connected(t)
+    f.paste(local)
+    f.pull(0, 4)
+    f.copy('2', other)
+    f.transport.offerClipboard({}, () => true)
+    f.pull(4, readFileSync(local).length - 4)
+    await turn()
+    assert.deepEqual(f.announcements, ['rdp-connection.test.mjs'])
+})
+
+test('a paste error stays with its original desktop', async t => {
+    const f = connected(t)
+    f.session.ui.ctrlV = () => { throw Error('closed') }
+    f.paste(local)
+    f.answer(true)
+    await turn()
+    assert.deepEqual(f.session.log, ['keys: file paste failed: closed'])
 })
