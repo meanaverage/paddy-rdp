@@ -16,9 +16,11 @@ The Web backend's synchronous `Session.offerClipboard(data, isCurrent)` binds lo
 
 Incoming clipboard data is independent of local read permission. A remote format announcement retires the prior copy before the new text or image data arrives. Replies and manual recovery actions belong to their original offer. An automatic native copy binds to pane and window focus when queued, or when it first gains focus while waiting. It keeps that authorization through any clipboard freshness check and up to host dispatch. Blur of the admitted pane or its window expires that authorization and leaves the current permitted offer available through **Copy from remote desktop** in the pane menu or clipboard notice. A trusted native write requires Paddy's private `navigator.clipboard.writeIfCurrent(content, isCurrent)` preloader method, which checks the attempt after queueing and serialization, immediately before host dispatch.
 
+The graphics patch takes the empty-view fix from [Tabby RDP #176](https://github.com/meanaverage/tabby-rdp/pull/176). This base already reports unavailable queue depth. Windows Retina connections request scale at sign-in ([#188](https://github.com/meanaverage/tabby-rdp/pull/188)). Both resize wrappers pass physical dimensions, and the active connection retains its latest layout until display control opens. For [#189](https://github.com/meanaverage/tabby-rdp/pull/189), the cursor callback supplies the actual reduction of the cropped pointer. CSS uses that ratio and the remote scale to size the image and hotspot across displays.
+
 ### Rebuild the IronRDP assets
 
-From the component root, use Node.js 22.23.5 on Apple Silicon and the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
+From the component root, use Node.js 26.8.2 on x86-64 Linux and the [pinned release build](https://github.com/meanaverage/tabby-rdp/blob/908ebc6edafb24584d40e267a0eb11b0cb0eaa94/scripts/build-ironrdp.sh). The script pins Rust 1.94.1, wasm-pack 0.15.0, wasm-bindgen 0.2.129 and Binaryen version 117. The original release targets Apple Silicon. The builds differ by platform. For this Linux build the matching Linux release executables were used for wasm-pack, wasm-bindgen and wasm-opt, with the same locked dependencies, path remapping and optimization settings. Use a scratch checkout because the script resets its IronRDP source directory before applying the release and Paddy patches.
 
 ```sh
 paddy_rdp="$(pwd)"
@@ -29,6 +31,8 @@ git checkout --detach 908ebc6edafb24584d40e267a0eb11b0cb0eaa94
 cp "$paddy_rdp/rdp-plugin/ironrdp/native-clipboard.patch" ironrdp/patches/0100-paddy-native-clipboard.patch
 cp "$paddy_rdp/rdp-plugin/ironrdp/permission-and-recovery.patch" ironrdp/patches/0101-paddy-permission-and-recovery.patch
 cp "$paddy_rdp/rdp-plugin/ironrdp/guarded-clipboard.patch" ironrdp/patches/0102-paddy-guarded-clipboard.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/empty-avc.patch" ironrdp/patches/0103-paddy-empty-avc.patch
+cp "$paddy_rdp/rdp-plugin/ironrdp/display.patch" ironrdp/patches/0104-paddy-display.patch
 sh scripts/build-ironrdp.sh
 for file in iron-remote-desktop.js iron-remote-desktop-rdp.js ironrdp-factory.js ironrdp_web_bg.wasm; do
     cmp "vendor/$file" "$paddy_rdp/rdp-plugin/vendor/$file" || exit

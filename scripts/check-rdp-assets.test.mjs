@@ -15,6 +15,8 @@ const ironRDPFiles = [
     'ironrdp/native-clipboard.patch',
     'ironrdp/permission-and-recovery.patch',
     'ironrdp/guarded-clipboard.patch',
+    'ironrdp/empty-avc.patch',
+    'ironrdp/display.patch',
 ]
 
 // Tabby RDP v0.7.0 ships these files under wasm/freerdp and LICENSE at the repository root.
@@ -60,7 +62,7 @@ function replaceManifestEntry (root, file, replace) {
 test('accepts the packaged IronRDP and FreeRDP files', t => {
     const result = checkAssets(fixture(t))
     assert.equal(result.status, 0, result.stderr)
-    assert.match(result.stdout, /Verified 8 RDP assets and patches/)
+    assert.match(result.stdout, /Verified 10 RDP assets and patches/)
     assert.match(result.stdout, /Verified 10 FreeRDP release files/)
 })
 
@@ -149,7 +151,7 @@ test('verifies a further shipped entry in the IronRDP manifest', t => {
         `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ${file}\n`)
     const valid = checkAssets(root)
     assert.equal(valid.status, 0, valid.stderr)
-    assert.match(valid.stdout, /Verified 9 RDP assets and patches/)
+    assert.match(valid.stdout, /Verified 11 RDP assets and patches/)
 
     appendFileSync(asset, Buffer.of(0))
     const invalid = checkAssets(root)

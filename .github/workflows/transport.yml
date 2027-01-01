@@ -35,7 +35,7 @@ jobs:
       - run: node scripts/check-sdk.mjs
 
   ironrdp-clipboard:
-    name: IronRDP clipboard guards
+    name: IronRDP clipboard, graphics and display control
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -68,6 +68,8 @@ jobs:
           git apply --whitespace=nowarn "$paddy_patches/native-clipboard.patch"
           git apply --whitespace=nowarn "$paddy_patches/permission-and-recovery.patch"
           git apply --whitespace=nowarn "$paddy_patches/guarded-clipboard.patch"
+          git apply --whitespace=nowarn "$paddy_patches/empty-avc.patch"
+          git apply --whitespace=nowarn "$paddy_patches/display.patch"
           mkdir "$scratch/tmp"
           printf 'IRONRDP_CLIPBOARD_SCRATCH=%s\nCARGO_TARGET_DIR=%s/target\nTMPDIR=%s/tmp\n' \
             "$scratch" "$scratch" "$scratch" >> "$GITHUB_ENV"
@@ -86,8 +88,12 @@ jobs:
           fi
           cd "$IRONRDP_CLIPBOARD_SCRATCH/ironrdp"
           cargo +"$toolchain" test --locked --release -p ironrdp-web --target wasm32-unknown-unknown clipboard
-      - name: Check the Web Component clipboard lifecycle
+      - name: Check external video frames and the first monitor layout
+        run: |
+          cd "$IRONRDP_CLIPBOARD_SCRATCH/ironrdp"
+          cargo test --locked -p ironrdp-testsuite-core --test integration_tests_core -- egfx::external_h264:: first_display_caps_send_only_the_latest_resize
+      - name: Check the Web Component clipboard lifecycle and display
         run: |
           cd "$IRONRDP_CLIPBOARD_SCRATCH/ironrdp/web-client/iron-remote-desktop"
           npm ci --no-audit --no-fund
-          npm test -- src/services/clipboardLifecycle.test.ts
+          npm test -- src/services/clipboardLifecycle.test.ts src/services/display.test.ts
