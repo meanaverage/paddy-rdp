@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, ComponentRef, ElementRef, HostBinding, Injectable, Injector, NgZone, OnDestroy, OnInit, ViewContainerRef } from '@angular/core'
 import { basename } from 'path'
 import { Subscription } from 'rxjs'
-import { AppService, ConfigService, HotkeyDescription, HotkeysService, NotificationsService, PlatformService, ProfilesService } from 'tabby-core'
+import { AppService, ConfigService, HotkeyDescription, HotkeysService, NotificationsService, PartialProfile, PlatformService, Profile, ProfilesService } from 'tabby-core'
 import { SettingsTabComponent, SettingsTabProvider } from 'tabby-settings'
 import { ASK_GATEWAY_ACCOUNT, SavedAccount, signInName } from './accounts'
 import { CLIPBOARD_LABELS, ownClipboard } from './clipboard'
@@ -1143,13 +1143,16 @@ export class RemoteDesktopSettingsComponent implements OnInit, OnDestroy {
         }
     }
 
-    /** Tabby's profile editor (EditProfileModalComponent), opened in Angular's zone so that it is drawn at once; null without it. */
-    private openModal (): any {
+    /** Enter the zone after loading the profiles so the editor draws before the next click. */
+    private async openModal (profile: PartialProfile<Profile>, creating = false): Promise<PartialProfile<Profile> | null> {
+        const profiles = this.injector.get(ProfilesService)
         try {
             const { NgbModal } = require('@ng-bootstrap/ng-bootstrap')
             const { EditProfileModalComponent } = require('tabby-settings')
-            return this.zone.run(() => this.injector.get<{ open: (component: unknown, options: { size: string }) => any }>(NgbModal).open(EditProfileModalComponent, { size: 'lg' }))
+            return await this.zone.run(() => profiles.openProfileEditor(this.injector.get(NgbModal), EditProfileModalComponent,
+                profile, creating ? { newName: 'Remote desktop', template: true } : {}))
         } catch {
+            this.showTabbySettings('profiles')
             return null
         }
     }
@@ -1182,57 +1185,29 @@ export class RemoteDesktopSettingsComponent implements OnInit, OnDestroy {
         await this.config.save()
     }
 
-    /** Tabby's own profile editor on an existing profile, as its Profiles page opens it; saves what comes back. */
     private async editProfile (id: string): Promise<void> {
         const profiles = this.injector.get(ProfilesService)
         const profile = (await profiles.getProfiles()).find(p => p.id === id)
-        const provider = profile && profiles.providerForProfile(profile)
-        // Opened inside Angular's zone: after the await above, the zone can be lost, and a modal opened outside it isn't
-        // drawn until the next click, which then lands outside it and closes it.
-        const modal = provider ? this.openModal() : null
-        if (!modal || !profile || !provider) {
+        if (!profile || !profiles.providerForProfile(profile)) {
             this.showTabbySettings('profiles')
             return
         }
-        modal.componentInstance.partialProfile = JSON.parse(JSON.stringify(profile))
-        modal.componentInstance.profileProvider = provider
-        const result = await modal.result.catch(() => null)
-        if (!result) {
-            return
-        }
-        result.type = provider.id
-        await profiles.writeProfile(result)
-        await this.config.save()
+        await this.openModal(profile)
     }
 
-    /** Tabby's own profile editor, for a new remote desktop profile; else its Profiles page. */
     private async newProfile (): Promise<void> {
         const profiles = this.injector.get(ProfilesService)
         const template = (await profiles.getProfiles()).find(p => p.type === RDP_PROFILE_TYPE && p.isTemplate)
-        const provider = template && profiles.providerForProfile(template)
-        // The group first: the editor reads its profile as soon as it opens.
-        const group = provider ? await this.desktop.remoteDesktopGroup() : ''
-        const modal = provider ? this.openModal() : null
-        if (!modal || !template || !provider) {
+        if (!template || !profiles.providerForProfile(template)) {
             this.showTabbySettings('profiles')
             return
         }
-        const { id: _id, isBuiltin: _b, isTemplate: _t, ...base } = JSON.parse(JSON.stringify(template))
-        // In the plugin's group from the start, so the editor shows that group's defaults (an account, say) and a choice
-        // made against them ("Ask for the account") is kept as the override it is.
-        modal.componentInstance.partialProfile = { ...base, name: '', group }
-        modal.componentInstance.profileProvider = provider
-        const result = await modal.result.catch(() => null)
-        if (!result) {
-            return
+        const group = await this.desktop.remoteDesktopGroup()
+        const { id: _id, isBuiltin: _b, isTemplate: _t, ...base } = template
+        const result = await this.openModal({ ...base, name: '', group }, true)
+        if (result) {
+            this.injector.get(NotificationsService).notice(`Added "${result.name}": it's in the profile list with your other connections`)
         }
-        result.type = RDP_PROFILE_TYPE
-        if (!result.name) {
-            result.name = provider.getSuggestedName(profiles.getConfigProxyForProfile(result)) ?? 'Remote desktop'
-        }
-        await profiles.newProfile(result)
-        await this.config.save()
-        this.injector.get(NotificationsService).notice(`Added "${result.name}": it's in the profile list with your other connections`)
     }
 
     /** Another page of Tabby's settings (Hotkeys, Profiles & connections). */

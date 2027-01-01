@@ -28,6 +28,7 @@ export function newAccountOption (
     label: (a: SavedAccount) => string,
     save: (input: NewAccountInput) => Promise<SavedAccount>,
     onChange: (id: string) => void,
+    pending?: (saving: boolean) => void,
 ): (value: string) => void {
     select.append(new Option('New account…', NEW_ACCOUNT))
     let last = select.value
@@ -35,6 +36,7 @@ export function newAccountOption (
     let submission = 0
     const close = () => {
         submission++
+        pending?.(false)
         form?.remove()
         form = null
     }
@@ -87,6 +89,7 @@ export function newAccountOption (
                 return
             }
             const attempt = ++submission
+            pending?.(true)
             try {
                 const account = await save({ name: field('name').value.trim(), username, domain: field('domain').value.trim(), password: field('password').value })
                 if (attempt !== submission) { return }
@@ -97,6 +100,7 @@ export function newAccountOption (
                 select.dispatchEvent(new Event('change'))
             } catch (e: any) {
                 if (attempt !== submission) { return }
+                pending?.(false)
                 error.textContent = `Couldn't save it: ${e?.message ?? e}`
             }
         })

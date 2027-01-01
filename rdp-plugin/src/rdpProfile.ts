@@ -200,6 +200,7 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
     private connectionInputs?: { address: HTMLInputElement, gateway: HTMLInputElement }
     private staged: { address?: string, gateway?: string } = {}
     changed?: () => void
+    saveBlocked = false
     rebind!: () => void
 
     get hasPendingChanges (): boolean {
@@ -303,7 +304,10 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
                 throw new Error(keychainError)
             }
             return desktop.accounts().find(a => a.id === id)!
-        }, id => { this.profile.options.account = id })
+        }, id => { this.profile.options.account = id }, pending => {
+            this.saveBlocked = pending
+            this.changed?.()
+        })
         saved.addEventListener('change', ownAccount)
         username.addEventListener('input', () => { this.profile.options.username = username.value.trim() })
         domain.addEventListener('input', () => { this.profile.options.domain = domain.value.trim() })
@@ -366,8 +370,7 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
         }, () => null)
     }
 
-    save (): void | (() => void) {
-        const o = this.profile.options
+    save (edits: Partial<RDPProfile['options']>): void | (() => void) {
         if (this.connectionInputs) {
             const { address: addressInput, gateway: gatewayInput } = this.connectionInputs
             const addressText = addressInput.value.trim()
@@ -384,26 +387,28 @@ export class RDPProfileSettingsComponent implements ProfileSettingsComponent<RDP
                 // Refuse the write before preparing any change to saved credentials.
                 throw new Error(`Cannot save this RDP profile: ${addressError || gatewayError}`)
             }
-            // Commit the two connection fields together only after both drafts pass validation.
-            o.host = address?.host ?? ''
-            // A blank destination carries no port edit: keep custom/inherited ports in group and type defaults.
-            if (address) { o.port = address.port }
-            o.gateway = gatewayText
+            // Write explicit choices on the detached proposal, even when the new group agrees.
+            if (this.staged.address !== undefined) {
+                edits.host = address?.host ?? ''
+                if (address) { edits.port = address.port }
+            }
+            if (this.staged.gateway !== undefined) { edits.gateway = gatewayText }
         }
+        const o = { ...this.profile.options, ...edits }
         const { id, account, user, via, gateway } = this.before
         if (!id) { return }
         const { id: profileId, name } = this.profile
         const desktop = this.injector.get(RemoteDesktopService)
         if (!o.host || (o.via ?? '') !== via) {
             // Clearing a direct desktop or changing its route retires only its own saved sign-in.
-            if (via || !profileId) { return }
-            return () => { void desktop.forgetDesktop(id, true, `"${name}"`, { user, except: profileId }).catch(() => null) }
+            if (via) { return }
+            return () => { void desktop.forgetDesktop(id, true, `"${name}"`, { user, except: profileId || undefined }).catch(() => null) }
         }
         // Capture both identities before persistence. The draft can change while the write is pending.
         const toId = desktopIdOf(o)
         const accountChanged = `${o.username ?? ''}\n${o.domain ?? ''}\n${o.account ?? ''}` !== account
         const gateways = { from: gateway, to: o.gateway }
-        const users = via ? undefined : { from: user, to: signsInAs(o), except: profileId }
+        const users = via ? undefined : { from: user, to: signsInAs(o), except: profileId || undefined }
         return () => { void desktop.desktopEdited(id, toId, accountChanged, !via, gateways, users).catch(() => null) }
     }
 }
